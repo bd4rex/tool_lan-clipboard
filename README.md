@@ -47,7 +47,7 @@ LAN Clipboard is a lightweight local-network web tool for moving short text and 
 ## 快速启动 / Quick Start
 
 ```bash
-git clone https://github.com/bd4rex/lan-clipboard.git
+git clone https://github.com/bd4rex/tool_lan-clipboard.git lan-clipboard
 cd lan-clipboard
 python3 server.py --host 0.0.0.0 --port 8765
 ```
