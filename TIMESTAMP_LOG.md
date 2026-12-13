@@ -397,3 +397,11 @@ Deployment target descriptions should stay generic. Do not include real IP addre
 - `41cc595e899c95a42d9398adc55bc42baabdaf7f` 修复 3 个 P3 和上传失败时的清理顺序。长文件名优先保留扩展名，条数不限时显示“不限制条数”，英文文件选择说明与实际页面一致。The second commit preserves filename extensions, corrects the unlimited-item label and picker documentation, and releases storage reservations before sending error responses.
 - 本地 50 项 Python 和 19 项 Node.js 测试通过。另以 50 轮共 300 次失败上传验证清理顺序，浏览器检查了长文件名下载和三种视口宽度。All 69 local tests passed. Separate checks covered 300 failed requests, long-name downloads and three viewport widths.
 - 本次提交仅包含代码、测试和文档。未包含部署配置、运行数据、凭据、真实主机地址或临时工具。Only code, tests and documentation are included. Runtime data, configuration, credentials, deployment addresses and temporary tools remain private.
+
+### 2026-12-13 12:45:11 CST 合并与服务器验收 / Merge and Deployment Verification
+
+- [PR #1](https://github.com/bd4rex/tool_lan-clipboard/pull/1) 已合并到 `main`，合并提交为 `39d9cca9c545dc519601e0efd4a62fadcb09a061`。The merged tree matches the tested branch tip `700a735ce8a63474644851b56ea726c0d5afe1e2`.
+- 本地和服务器的隔离测试均通过 50 项 Python 和 19 项 Node.js 用例。All 69 tests passed locally and in the isolated server staging directory.
+- 确认列表为空且没有上传预留，备份原文件、配置和 SQLite 后重启服务。13 个发布文件与合并提交校验一致，HTTP、端口 `8765`、10 GiB 上传上限、200 条和默认 30 分钟保留设置未变。The service was backed up and restarted with no items or active reservations. All 13 tracked files matched the merge commit and runtime settings were preserved.
+- 在内网验证 1,048,577 字节的合成文件，长文件名保留 `.tar.gz`，下载 SHA-256 一致，Range 返回 `206`，延期增加 1800 秒，列表版本随变更刷新。已删除测试记录并确认链接失效，SQLite 检查通过。A synthetic LAN transfer passed filename, checksum, partial download, extension and conditional polling checks. Only the probe was deleted. Its URL then returned 404 and SQLite passed its integrity check.
+- 本条日志单独提交并同步，不需再次重启服务。This entry follows in a documentation-only commit without another restart.
