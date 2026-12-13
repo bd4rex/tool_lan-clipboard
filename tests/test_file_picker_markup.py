@@ -55,7 +55,7 @@ class FilePickerMarkupTestCase(unittest.TestCase):
         self.assertEqual(len(self.page.assets), 2)
         for asset in self.page.assets:
             self.assertTrue(asset.startswith("/static/"))
-            self.assertTrue(asset.endswith("?v=20261212-transfer"))
+            self.assertTrue(asset.endswith("?v=20261213-transfer"))
 
 
 if __name__ == "__main__":

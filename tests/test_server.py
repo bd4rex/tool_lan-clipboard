@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -783,6 +783,65 @@ server.main()
         self.assertEqual(status, 507, payload)
         self.assertEqual(len(calls), 2)
         self.assert_no_upload_leftovers()
+
+    def test_failed_upload_releases_storage_before_sending_response(self):
+        app = server_module
+        app.available_memory_bytes = lambda: 64 * 1024 ** 3
+        send_error = app.ClipboardHandler.send_error_json
+        snapshots = []
+
+        def observe(handler, status, message):
+            snapshots.append((status, set(app.IN_FLIGHT_UPLOAD_NAMES), app.storage_reservation_info()))
+            return send_error(handler, status, message)
+
+        with patch.object(app.ClipboardHandler, "send_error_json", observe):
+            for memory in (False, True):
+                app.MEMORY_STORE_ENABLED = memory
+                with patch.object(app, "MAX_UPLOAD_BYTES", 1024):
+                    self.assertEqual(self.upload_files([b"x" * 1025])[0], 413)
+            app.MEMORY_STORE_ENABLED = False
+            for error, expected in ((OSError(errno.ENOSPC, "full"), 507), (OSError("write"), 500)):
+                with patch.object(app.ClipboardHandler, "read_part_to_file", side_effect=error):
+                    self.assertEqual(self.upload_files([b"disk"])[0], expected)
+            app.MEMORY_STORE_ENABLED = True
+            with patch.object(app.ClipboardHandler, "read_part_to_buffer", side_effect=MemoryError()):
+                self.assertEqual(self.upload_files([b"memory"])[0], 503)
+        self.assertEqual(snapshots, [(code, set(), (0, 0)) for code in (413, 413, 507, 500, 503)])
+        self.assert_no_upload_leftovers()
+
+    def test_long_names_keep_extension_in_list_and_download(self):
+        app = server_module
+        app.available_memory_bytes = lambda: 64 * 1024 ** 3
+        for memory in (False, True):
+            app.MEMORY_STORE_ENABLED = memory
+            for stem, suffix in (("a" * 160, ".xlsx"), ("资料" * 95, ".PDF"), ("b" * 200, ".tar.gz")):
+                with self.subTest(memory=memory, suffix=suffix):
+                    body, headers = multipart_body([b"data"])
+                    body = body.replace(b"file-0.bin", (stem + suffix).encode())
+                    headers["Content-Length"] = str(len(body))
+                    status, _, response = self.request("POST", "/api/upload", body, headers)
+                    self.assertEqual(status, 201)
+                    item = json.loads(response)["items"][0]
+                    name = item["filename"]
+                    self.assertLessEqual(len(name), 160)
+                    self.assertLessEqual(len(name.encode()), 255)
+                    self.assertTrue(name.endswith(suffix))
+                    self.assertTrue(name.startswith(stem[0]))
+                    listed = json.loads(self.request("GET", "/api/items")[2])["items"][0]
+                    self.assertEqual(listed["filename"], name)
+                    status, headers, data = self.request("GET", item["downloadUrl"])
+                    self.assertEqual((status, data), (200, b"data"))
+                    encoded = headers["content-disposition"].split("filename*=UTF-8''")[1]
+                    self.assertEqual(unquote(encoded), name)
+
+    def test_filename_limit_keeps_short_and_extensionless_names_safe(self):
+        safe = server_module.safe_filename
+        self.assertEqual(safe("report.v1.xlsx"), "report.v1.xlsx")
+        self.assertEqual(safe("x" * 156 + ".pdf"), "x" * 156 + ".pdf")
+        self.assertEqual(safe("a" * 180), "a" * 160)
+        self.assertEqual(safe("../file.\r\nzip"), "file.zip")
+        self.assertEqual(safe(" . "), "download")
+        self.assertLessEqual(len(safe("a." + "x" * 200)), 160)
 
     def test_over_size_upload_removes_partial_file(self):
         server_module.MEMORY_STORE_ENABLED = False

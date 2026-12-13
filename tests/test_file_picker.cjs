@@ -75,6 +75,7 @@ function setup({ legacyFilters = false } = {}) {
   });
   vm.runInContext(source, context);
   const refresh = context.refreshItems;
+  const loadConfig = context.loadConfig;
   vm.runInContext(`
     loadConfig = async () => {};
     refreshItems = async () => {};
@@ -82,7 +83,7 @@ function setup({ legacyFilters = false } = {}) {
   `, context);
   get("#fileTtl").value = "1800";
   return {
-    get, uploads, context, refresh,
+    get, uploads, context, refresh, loadConfig,
     run: (code) => vm.runInContext(code, context),
     async choose(id, files) {
       const input = get(id);
@@ -93,6 +94,15 @@ function setup({ legacyFilters = false } = {}) {
     submit: () => get("#uploadForm").emit("submit"),
   };
 }
+
+test("retention label distinguishes an unlimited count from a positive limit", async () => {
+  const app = setup();
+  for (const [maxItems, label] of [[0, "不限制条数"], [-1, "不限制条数"], [200, "最多保留 200 条"]]) {
+    app.context.api = async () => ({ maxItems, defaultTtlSeconds: 1800, maxUploadBytes: 1024 });
+    await app.loadConfig();
+    assert.equal(app.get("#serverMeta").textContent, label + "，默认 30 分钟");
+  }
+});
 
 test("unrestricted picker replaces selection and accepts unknown and extensionless types", async () => {
   const app = setup();

@@ -170,8 +170,20 @@ def json_bytes(payload: object) -> bytes:
 def safe_filename(filename: str | None) -> str:
     cleaned = Path(filename or "download").name
     cleaned = "".join(ch for ch in cleaned if ch >= " " and ch not in {'"', "'", "\\", "/"})
-    cleaned = cleaned.strip(" .")
-    return cleaned[:160] or "download"
+    cleaned = cleaned.strip(" .") or "download"
+    if len(cleaned) <= 160 and len(cleaned.encode("utf-8")) <= 255:
+        return cleaned
+
+    # Reserve space for the suffix before shortening the stem, including on UTF-8 filesystems.
+    suffix = Path(cleaned).suffix
+    if cleaned.lower().endswith((".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst")):
+        suffix = cleaned[-(len(suffix) + 4):]
+    if len(suffix) >= 160 or len(suffix.encode("utf-8")) > 251:
+        suffix = ""
+    stem = cleaned.removesuffix(suffix)[:160 - len(suffix)]
+    budget = 255 - len(suffix.encode("utf-8"))
+    stem = stem.encode("utf-8")[:budget].decode("utf-8", errors="ignore")
+    return stem.rstrip(" .") + suffix
 
 
 def parse_multipart_boundary(content_type: str) -> bytes | None:
@@ -952,7 +964,11 @@ class ClipboardHandler(BaseHTTPRequestHandler):
             return self.send_error_json(HTTPStatus.INSUFFICIENT_STORAGE, message)
         protected_names: set[str] = set()
         try:
-            created = self.handle_reserved_upload(content_length, boundary, reservation, protected_names)
+            try:
+                created = self.handle_reserved_upload(content_length, boundary, reservation, protected_names)
+            finally:
+                release_in_flight_uploads(protected_names)
+                reservation.release()
         except ValueError as exc:
             return self.send_error_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(exc))
         except MemoryError:
@@ -961,9 +977,6 @@ class ClipboardHandler(BaseHTTPRequestHandler):
             if exc.errno == errno.ENOSPC:
                 return self.send_error_json(HTTPStatus.INSUFFICIENT_STORAGE, "硬盘已满，文件写入失败")
             return self.send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "文件写入失败")
-        finally:
-            release_in_flight_uploads(protected_names)
-            reservation.release()
         if not created:
             return self.send_error_json(HTTPStatus.BAD_REQUEST, "没有收到文件")
         self.send_json({"items": created}, HTTPStatus.CREATED)

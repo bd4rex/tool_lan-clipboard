@@ -266,7 +266,8 @@ async function loadConfig({ syncTtl = false } = {}) {
     codeBox.classList.add("is-visible");
   }
   fileHint.textContent = `单次上传上限 ${bytes(state.config.maxUploadBytes)}`;
-  serverMeta.textContent = `最多保留 ${state.config.maxItems} 条，默认 ${formatDuration(state.config.defaultTtlSeconds)}`;
+  const limit = state.config.maxItems > 0 ? `最多保留 ${state.config.maxItems} 条` : "不限制条数";
+  serverMeta.textContent = `${limit}，默认 ${formatDuration(state.config.defaultTtlSeconds)}`;
   if (syncTtl) {
     applyDefaultTtl(textTtl, state.config.defaultTtlSeconds);
     applyDefaultTtl(fileTtl, state.config.defaultTtlSeconds);
