@@ -389,3 +389,11 @@ Deployment target descriptions should stay generic. Do not include real IP addre
 - 发布结果 / Release result: 已备份旧代码、配置和 SQLite 后热更新，13 个发布文件校验一致；服务未重启，PID 和原内存文件数量未变，HTTP 健康检查及 SQLite 完整性检查通过。Backed up code, configuration, and SQLite before hot update; all 13 release-file hashes match. No restart, unchanged PID and existing memory-file count, with passing HTTP health and SQLite integrity checks.
 - 验证与配置 / Verification and configuration: 本地 32 项 Python + 10 项 Node.js、服务器暂存版本 32 项 Python 测试通过。原生标签点击可打开浏览器文件选择器，上传下载与三种视口布局通过；HTTP、端口 `8765`、10 GiB 上限及 1800 秒默认保留不变，后端和配置文件校验未变。Local 32 Python and 10 Node.js tests and 32 server staging tests passed. Native label activation, upload/download, and three viewport layouts passed; protocol, port, limits, retention, backend, and configuration remain unchanged.
 - 记录同步 / Record sync: 本条发布记录随后作为独立文档提交推送并同步服务器，不回填自身提交号；不包含运行数据、部署凭据或真实主机信息。This release record follows as a separate documentation commit and server sync without embedding its own commit ID, runtime data, credentials, or real host details.
+
+### 2026-12-13 12:41:18 CST 中转可靠性修复 / Transfer Reliability Fixes
+
+- 本次在 `bd4rex/tool_lan-clipboard` 的 `codex/review-fixes-20261213` 分支上开发，基于 `main` 的 `23beb0a186d4f78ae1871b9bf39bf2a89bce3e75`。The branch starts from the updated repository instructions on main.
+- `9e1b24954c20d20f47b58d5f6a42758564d3b401` 修复 3 个 P1 和 10 个 P2，涉及进程互斥、事务回滚、批量上传、容量计量、文本完整性和多设备同步。The first commit addresses three P1 and ten P2 findings in file storage, text handling and multi-device synchronization.
+- `41cc595e899c95a42d9398adc55bc42baabdaf7f` 修复 3 个 P3 和上传失败时的清理顺序。长文件名优先保留扩展名，条数不限时显示“不限制条数”，英文文件选择说明与实际页面一致。The second commit preserves filename extensions, corrects the unlimited-item label and picker documentation, and releases storage reservations before sending error responses.
+- 本地 50 项 Python 和 19 项 Node.js 测试通过。另以 50 轮共 300 次失败上传验证清理顺序，浏览器检查了长文件名下载和三种视口宽度。All 69 local tests passed. Separate checks covered 300 failed requests, long-name downloads and three viewport widths.
+- 本次提交仅包含代码、测试和文档。未包含部署配置、运行数据、凭据、真实主机地址或临时工具。Only code, tests and documentation are included. Runtime data, configuration, credentials, deployment addresses and temporary tools remain private.
