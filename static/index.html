@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>内网中转站</title>
-    <link rel="stylesheet" href="/static/styles.css?v=20260915-universal-picker">
+    <link rel="stylesheet" href="/static/styles.css?v=20261212-transfer">
   </head>
   <body>
     <main class="app-shell">
@@ -43,7 +43,7 @@
               <option value="0">不自动删除</option>
             </select>
           </div>
-          <textarea id="textInput" rows="8" maxlength="2097152" aria-label="文本内容" placeholder="粘贴文本"></textarea>
+          <textarea id="textInput" rows="8" aria-label="文本内容" aria-describedby="textCount" placeholder="粘贴文本"></textarea>
           <div class="form-row">
             <span id="textCount">0 B</span>
             <button type="submit">发送文本</button>
@@ -111,6 +111,6 @@
     </dialog>
 
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
-    <script src="/static/app.js?v=20260915-universal-picker"></script>
+    <script src="/static/app.js?v=20261212-transfer"></script>
   </body>
 </html>

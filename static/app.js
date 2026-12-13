@@ -1,12 +1,16 @@
 const state = {
   accessCode: localStorage.getItem("lanClipboardAccessCode") || "",
   config: null,
-  busy: false,
+  sendingText: false,
+  draftRevision: 0,
+  extending: new Set(),
   uploading: false,
   selectedFiles: [],
   toastTimer: null,
   serverTimeOffsetSeconds: 0,
-  itemsSignature: null,
+  itemsVersion: "",
+  refreshSequence: 0,
+  refreshing: false,
   diskFullAcknowledged: false,
 };
 
@@ -18,6 +22,7 @@ const itemsEl = $("#items");
 const textInput = $("#textInput");
 const textCount = $("#textCount");
 const textForm = $("#textForm");
+const textButton = $("#textForm button[type='submit']");
 const textTtl = $("#textTtl");
 const uploadForm = $("#uploadForm");
 const fileInput = $("#fileInput");
@@ -188,8 +193,11 @@ function updateDiskWarning(config) {
   const maxUpload = Number(config.maxUploadBytes || 0);
   let message = "";
 
-  if (Number.isFinite(usable) && usable <= 0) {
-    message = `硬盘空间不足：剩余 ${bytes(free)}，已低于系统预留 ${bytes(reserve)}。请删除旧文件、等待自动清理，或扩容后再上传。`;
+  if (usable <= 0 && free > reserve && config.diskReservedBytes > 0) {
+    message = "剩余硬盘空间已被正在进行的上传预留，请稍后再试。";
+    state.diskFullAcknowledged = false;
+  } else if (Number.isFinite(usable) && usable <= 0) {
+    message = `硬盘剩余 ${bytes(free)}，已达到系统预留下限 ${bytes(reserve)}。请删除旧文件、等待自动清理，或扩容后再上传。`;
     showDiskAlert("可用于上传的硬盘空间已经用完。请删除旧文件、等待自动清理，或扩容后再上传。", {
       config,
     });
@@ -214,7 +222,7 @@ function calibrateServerTime(serverTime, requestedAt, receivedAt) {
 }
 
 function isCsrfFailure(status, payload) {
-  return status === 403 && typeof payload === "object" && String(payload.error || "").includes("令牌");
+  return status === 403 && String(payload?.error || "").includes("令牌");
 }
 
 async function api(path, options = {}, retryCsrf = true) {
@@ -227,8 +235,10 @@ async function api(path, options = {}, retryCsrf = true) {
   const requestedAt = Date.now() / 1000;
   const response = await fetch(path, { ...options, headers });
   const receivedAt = Date.now() / 1000;
-  const responseDate = Date.parse(response.headers.get("Date") || "") / 1000;
-  calibrateServerTime(responseDate, requestedAt, receivedAt);
+  if (!path.startsWith("/api/items")) {
+    const responseDate = Date.parse(response.headers.get("Date") || "") / 1000;
+    calibrateServerTime(responseDate, requestedAt, receivedAt);
+  }
   const contentType = response.headers.get("Content-Type") || "";
   const payload = contentType.includes("application/json") ? await response.json() : await response.text();
   if (response.status === 401) {
@@ -275,18 +285,37 @@ function sendUploadFormData(path, form, onProgress) {
     });
     xhr.addEventListener("load", () => {
       const contentType = xhr.getResponseHeader("Content-Type") || "";
-      const payload = contentType.includes("application/json") ? JSON.parse(xhr.responseText || "{}") : xhr.responseText;
+      let payload;
+      if (contentType.includes("application/json")) {
+        try {
+          payload = JSON.parse(xhr.responseText);
+        } catch {
+          if (xhr.status !== 507) {
+            reject(new Error("上传结果无法确认，请先核对最近内容"));
+            return;
+          }
+        }
+      }
       if (xhr.status === 401) {
         codeBox.classList.add("is-visible");
         accessCodeInput.focus();
       }
       if (xhr.status >= 200 && xhr.status < 300) {
+        const files = form.getAll("file");
+        const items = payload?.items;
+        if (xhr.status !== 201 || !Array.isArray(items) || items.length !== files.length ||
+            !items.every((item, index) => item?.kind === "file" && typeof item.id === "string" &&
+              item.id.trim() && item.size === files[index].size && item.downloadUrl) ||
+            new Set(items.map((item) => item.id)).size !== files.length) {
+          reject(new Error("上传结果无法确认，请先核对最近内容"));
+          return;
+        }
         resolve(payload);
       } else {
         if (xhr.status === 507) {
-          showDiskAlert(payload.error || "硬盘空间不足，无法保存这次上传。", { force: true });
+          showDiskAlert(payload?.error || "硬盘空间不足，无法保存这次上传。", { force: true });
         }
-        const error = new Error(payload.error || `上传失败: ${xhr.status}`);
+        const error = new Error(payload?.error || `上传失败: ${xhr.status}`);
         error.status = xhr.status;
         error.csrfRejected = isCsrfFailure(xhr.status, payload);
         reject(error);
@@ -310,22 +339,6 @@ async function uploadFormData(path, form, onProgress, retryCsrf = true) {
   }
 }
 
-function itemsRenderSignature(items) {
-  return JSON.stringify(
-    items.map((item) => ({
-      id: item.id,
-      kind: item.kind,
-      size: item.size,
-      createdAt: item.createdAt,
-      expiresAt: item.expiresAt,
-      content: item.content,
-      filename: item.filename,
-      mimeType: item.mimeType,
-      storageBackend: item.storageBackend,
-    })),
-  );
-}
-
 function updateDownloadTargets(items) {
   const itemsById = new Map(items.map((item) => [item.id, item]));
   itemsEl.querySelectorAll(".item[data-id]").forEach((card) => {
@@ -333,32 +346,43 @@ function updateDownloadTargets(items) {
     const button = card.querySelector(".download-btn");
     if (!item || !button) return;
     button.dataset.downloadUrl = item.downloadUrl || "";
-    button.dataset.filename = item.filename || "download";
   });
 }
 
-async function refreshItems() {
-  if (state.busy) return;
+function refreshPage() {
+  loadConfig().catch(() => {});
+  return refreshItems();
+}
+
+async function refreshItems({ background = false } = {}) {
+  if (background && state.refreshing) return;
+  const sequence = ++state.refreshSequence;
+  const version = state.itemsVersion;
+  state.refreshing = true;
   syncState.textContent = "同步中";
   try {
     const requestedAt = Date.now() / 1000;
-    const data = await api("/api/items");
+    const data = await api(version ? `/api/items?version=${encodeURIComponent(version)}` : "/api/items");
+    if (sequence !== state.refreshSequence) return;
     const receivedAt = Date.now() / 1000;
     const serverTime = Number(data.serverTime);
     calibrateServerTime(serverTime, requestedAt, receivedAt);
-    const items = data.items || [];
-    const signature = itemsRenderSignature(items);
-    if (signature !== state.itemsSignature) {
-      renderItems(items);
-      state.itemsSignature = signature;
-    } else {
-      updateDownloadTargets(items);
+    if (data.unchanged && version && data.version === version) {
+      updateDownloadTargets(data.downloads || []);
       updateCountdowns();
+    } else if (Array.isArray(data.items)) {
+      renderItems(data.items);
+      state.itemsVersion = data.version || "";
+    } else {
+      throw new Error("同步响应格式不正确");
     }
     syncState.textContent = `已同步 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
   } catch (error) {
+    if (sequence !== state.refreshSequence) return;
     syncState.textContent = "同步失败";
     showToast(error.message);
+  } finally {
+    if (sequence === state.refreshSequence) state.refreshing = false;
   }
 }
 
@@ -396,6 +420,7 @@ function renderItems(items) {
     const created = document.createElement("span");
     created.textContent = `发布 ${formatTime(item.createdAt)}`;
     const expires = document.createElement("span");
+    expires.className = "item-expiry";
     expires.textContent = `保留 ${formatTime(item.expiresAt)}`;
     meta.append(badge, created, expires);
     if (item.kind === "file") {
@@ -411,7 +436,7 @@ function renderItems(items) {
       const copyBtn = document.createElement("button");
       copyBtn.type = "button";
       copyBtn.textContent = "复制";
-      copyBtn.addEventListener("click", () => copyText(item.content || ""));
+      copyBtn.addEventListener("click", () => copyText(item.content || "", card.querySelector(".text-body")));
       actions.append(copyBtn);
     } else {
       const downloadBtn = document.createElement("button");
@@ -481,6 +506,7 @@ function renderItems(items) {
         }
         const extendButton = document.createElement("button");
         extendButton.type = "button";
+        extendButton.disabled = state.extending.has(item.id);
         extendButton.textContent = "延长";
         extendButton.addEventListener("click", () => {
           extendFile(item.id, Number(extensionSelect.value), extendButton);
@@ -499,7 +525,7 @@ function renderItems(items) {
   updateCountdowns();
 }
 
-async function copyText(content) {
+async function copyText(content, source) {
   try {
     await navigator.clipboard.writeText(content);
     showToast("已复制");
@@ -507,10 +533,19 @@ async function copyText(content) {
     const area = document.createElement("textarea");
     area.value = content;
     document.body.append(area);
-    area.select();
-    document.execCommand("copy");
-    area.remove();
-    showToast("已复制");
+    let copied = false;
+    try {
+      area.select();
+      copied = document.execCommand("copy");
+    } catch {
+      // Keep the original text selected for manual copying below.
+    } finally {
+      area.remove();
+    }
+    if (!copied && source) {
+      window.getSelection()?.selectAllChildren(source);
+    }
+    showToast(copied ? "已复制" : "自动复制失败，请手动复制");
   }
 }
 
@@ -531,56 +566,81 @@ async function deleteItem(id) {
   try {
     await api(`/api/items/${encodeURIComponent(id)}`, { method: "DELETE" });
     showToast("已删除");
-    await loadConfig();
-    await refreshItems();
+    await refreshPage();
   } catch (error) {
     showToast(error.message);
   }
 }
 
 async function extendFile(id, seconds, button) {
+  if (state.extending.has(id)) return;
+  state.extending.add(id);
   button.disabled = true;
+  const selector = `.item[data-id="${CSS.escape(id)}"]`;
   try {
-    await api(`/api/items/${encodeURIComponent(id)}/extend`, {
+    const result = await api(`/api/items/${encodeURIComponent(id)}/extend`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ seconds }),
     });
+    const card = itemsEl.querySelector(selector);
+    if (card) {
+      card.querySelector(".expiry-countdown").dataset.expiresAt = String(result.item.expiresAt);
+      card.querySelector(".item-expiry").textContent = `保留 ${formatTime(result.item.expiresAt)}`;
+      updateCountdowns();
+    }
     showToast(`已延长 ${formatDuration(seconds)}`);
-    await refreshItems();
   } catch (error) {
     showToast(error.message);
+    return;
+  } finally {
+    state.extending.delete(id);
     button.disabled = false;
+    const current = itemsEl.querySelector(`${selector} .expiry-extension button`);
+    if (current) current.disabled = false;
   }
+  await refreshItems();
 }
 
 textInput.addEventListener("input", () => {
+  state.draftRevision++;
   textCount.textContent = bytes(new TextEncoder().encode(textInput.value).length);
 });
 
 textForm.addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (state.sendingText) return;
   const content = textInput.value;
+  const revision = state.draftRevision;
   if (!content.trim()) {
     showToast("文本不能为空");
     return;
   }
+  const limit = state.config?.maxTextBytes;
+  if (Number.isFinite(limit) && new TextEncoder().encode(content).length > limit) {
+    showToast(`文本超过 ${bytes(limit)} 上限，内容已保留`);
+    return;
+  }
+  state.sendingText = true;
+  textButton.disabled = true;
   try {
-    state.busy = true;
-    await api("/api/text", {
+    const response = await api("/api/text", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ content, expiresInSeconds: ttlFrom("#textTtl") }),
     });
-    textInput.value = "";
-    textCount.textContent = "0 B";
+    if (response?.item?.content !== content) throw new Error("发送结果无法确认，请先核对最近内容");
+    if (revision === state.draftRevision && textInput.value === content) {
+      textInput.value = "";
+      textCount.textContent = "0 B";
+      if (appShell?.dataset.mobileView === "text") showRecentContentOnMobile();
+    }
     showToast("已发送");
-    showRecentContentOnMobile();
   } catch (error) {
     showToast(error.message);
   } finally {
-    state.busy = false;
-    await loadConfig();
+    state.sendingText = false;
+    textButton.disabled = false;
     await refreshItems();
   }
 });
@@ -663,7 +723,6 @@ uploadForm.addEventListener("submit", async (event) => {
   files.forEach((file) => form.append("file", file));
   form.append("expiresInSeconds", ttlFrom("#fileTtl"));
   try {
-    state.busy = true;
     setUploading(true);
     await uploadFormData("/api/upload", form, (loaded, total) => {
       const percent = Math.round((loaded / total) * 100);
@@ -673,30 +732,24 @@ uploadForm.addEventListener("submit", async (event) => {
     filePickers.forEach((input) => { input.value = ""; });
     updateSelectedFiles();
     showToast("已上传");
-    showRecentContentOnMobile();
+    if (appShell?.dataset.mobileView === "file") showRecentContentOnMobile();
   } catch (error) {
     updateSelectedFiles();
     showToast(error.message);
   } finally {
     setUploading(false);
-    state.busy = false;
-    await loadConfig();
-    await refreshItems();
+    await refreshPage();
   }
 });
 
-$("#refreshBtn").addEventListener("click", async () => {
-  await loadConfig();
-  await refreshItems();
-});
+$("#refreshBtn").addEventListener("click", refreshPage);
 
 $("#clearBtn").addEventListener("click", async () => {
   if (!confirm("清空所有内容？")) return;
   try {
     await api("/api/clear", { method: "POST" });
     showToast("已清空");
-    await loadConfig();
-    await refreshItems();
+    await refreshPage();
   } catch (error) {
     showToast(error.message);
   }
@@ -718,6 +771,6 @@ loadConfig({ syncTtl: true })
   .then(refreshItems)
   .catch((error) => showToast(error.message));
 
-setInterval(refreshItems, 3000);
+setInterval(() => refreshItems({ background: true }), 3000);
 setInterval(() => loadConfig().catch(() => {}), CONFIG_REFRESH_INTERVAL_MS);
 setInterval(updateCountdowns, 1000);
