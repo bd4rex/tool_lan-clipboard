@@ -44,15 +44,19 @@ This tool was built to move temporary text and files between computers on the sa
 - `POST /api/clear`: 清空全部内容 / clear all items.
 - `GET /health`: 健康检查 / health check.
 
+首次请求 `GET /api/items` 取得完整列表和 `version`。后续请求使用 `GET /api/items?version=...`。版本基于写入顺序、条目 ID、类型和到期时间。版本相同时返回 `unchanged: true`、`serverTime`、`version` 和 `downloads`，其中包含文件 ID 和更新的下载地址。新增、删除、延期和过期会触发完整列表。
+
+The first list response includes a version based on insertion order, item IDs, kinds and expiry times. Requests with a matching `?version=...` receive `unchanged: true`, `serverTime`, `version` and refreshed file URLs in `downloads`. Additions, deletions, extensions and expiry trigger a full list. Clients without a version still receive all items.
+
 所有写接口要求 `X-CSRF-Token`，令牌由同源页面通过 `/api/config` 获取。默认不开放跨站 API。
 
 All write endpoints require `X-CSRF-Token`, obtained by the same-origin UI from `/api/config`. Cross-origin API access is disabled by default.
 
 ## 存储模型 / Storage Model
 
-SQLite 只保存元数据。文件内容有两种后端：
+SQLite 保存文本和文件元数据。文件内容有两种后端。
 
-SQLite stores metadata only. File content has two storage backends:
+SQLite stores text and file metadata. File content has two storage backends.
 
 - `memory`: 文件保存在当前服务进程内存里，重启后失效。Files live in the running process and disappear on restart.
 - `disk`: 文件流式写入 `data/uploads/`。Files are streamed to `data/uploads/`.
@@ -69,9 +73,9 @@ A background cleanup thread removes expired records and files on the `CLEANUP_IN
 
 Expiry cleanup, retention trimming, orphan scans, and manual deletion acquire `BEGIN IMMEDIATE` before reading metadata. This serializes them with extensions and upload commits so cleanup cannot delete files based on pre-extension expiry snapshots. Database contexts commit or roll back and close their connections before sending either successful or error HTTP responses, keeping slow response readers outside write transactions.
 
-列表和淘汰使用 `created_at DESC, rowid DESC`，同一秒的记录按插入顺序稳定保留最新内容，无需迁移已有数据库。启用条数限制时，单批文件数量超过 `MAX_ITEMS` 会整批拒绝，已写入的临时文件会清理，已有记录不受本次拒绝操作影响。
+启动先独占数据目录并绑定端口，再初始化存储。列表和淘汰按 `rowid DESC` 使用写入顺序。取得写锁后确定创建时间，超过 `MAX_ITEMS` 的批次整批拒绝，合法批次提交前逐项检查。淘汰、过期、删除和清空仅在事务提交后回收旧内容。回滚时只清理未提交的新文件。
 
-Listing and trimming use `created_at DESC, rowid DESC`, retaining the newest insertions within the same second without a database migration. When the retention cap is enabled, a batch exceeding `MAX_ITEMS` files is rejected in full; its temporary files are removed without evicting existing records.
+Startup locks the data directory and binds the port before initializing storage. Listing and trimming follow insertion order using `rowid DESC`. Writers assign timestamps after acquiring the write lock. Batches over `MAX_ITEMS` are rejected and accepted batches are checked before commit. Trimming, expiry, deletion and clearing reclaim old payloads only after commit. Rollback discards only uncommitted uploads.
 
 ## 内存/硬盘自动策略 / Memory-or-Disk Strategy
 
@@ -80,9 +84,9 @@ Listing and trimming use `created_at DESC, rowid DESC`, retaining the newest ins
 Uploads use memory when all of these are true:
 
 - `MEMORY_STORE_ENABLED` 已启用。`MEMORY_STORE_ENABLED` is enabled.
-- 请求大小没有超过 `MAX_UPLOAD_MB`。The request is within `MAX_UPLOAD_MB`.
+- 同批文件的净字节总和受 `MAX_UPLOAD_MB` 限制。The combined file payload is limited by `MAX_UPLOAD_MB`.
 - `MEMORY_STORE_MAX_MB` 未设置，或请求大小没有超过该值。`MEMORY_STORE_MAX_MB` is unset or large enough.
-- 当前可用内存扣除已有内存文件后，仍能保留 `MEMORY_RESERVE_MB`。Available memory minus current memory-backed files can still preserve `MEMORY_RESERVE_MB`.
+- 系统可用内存已反映已分配的文件，仍须保留 `MEMORY_RESERVE_MB`。The OS memory sample already reflects resident files. The server preserves `MEMORY_RESERVE_MB`.
 - 剩余可用内存大于请求大小乘以 `MEMORY_SAFETY_MULTIPLIER`。Remaining available memory is larger than request size times `MEMORY_SAFETY_MULTIPLIER`.
 - 当前没有其他上传预留掉同一份容量。No in-flight upload has already reserved the same capacity.
 
@@ -98,13 +102,13 @@ Before disk-backed writes, the server checks the filesystem that contains `data/
 
 - `diskFreeBytes`: 文件系统实际剩余空间。Actual free filesystem space.
 - `diskReserveBytes`: 按 `DISK_RESERVE_MB` 保留给系统的空间。Space reserved for the system through `DISK_RESERVE_MB`.
-- `diskUsableBytes`: `diskFreeBytes - diskReserveBytes`，小于 0 时按 0 处理。`diskFreeBytes - diskReserveBytes`, floored at 0.
-- `diskReservedBytes`: 正在上传但尚未完成的落盘预留。Disk capacity reserved by in-flight uploads.
+- `diskUsableBytes` = `max(0, diskFreeBytes - diskReserveBytes - diskReservedBytes)`.
+- `diskReservedBytes` 随文件分块写入递减，请求结束后释放剩余预留。Disk reservations decrease with each block written. The remainder is released when the request finishes.
 - `diskWarning`: 当 `diskUsableBytes` 低于 `MAX_UPLOAD_MB` 时为 `true`，前端显示提示。`true` when `diskUsableBytes` is below `MAX_UPLOAD_MB`, which makes the UI show a warning.
 
-如果本次上传无法放入可用落盘空间，后端返回 `507 Insufficient Storage`，前端同时用 toast 和模态提示框展示错误。定时配置刷新检测到 `diskUsableBytes <= 0` 时也会自动弹框；用户关闭后不会在每次轮询时重复打开，空间恢复后会重置该状态。
+无法分配存储空间、文件写入遇到满盘或 SQLite 返回空间不足时，服务端返回 `507`，页面立即弹框。轮询时若剩余空间仅被其他上传预留，页面显示临时占用提示。实际空间达到系统预留下限时弹框，关闭后直到空间恢复才重新提醒。
 
-If an upload cannot fit into usable disk space, the backend returns `507 Insufficient Storage` and the frontend displays both a toast and a modal alert. Periodic configuration refreshes also open the modal when `diskUsableBytes <= 0`; dismissal suppresses repeated polling alerts until capacity recovers.
+Storage allocation failures, full-disk writes and SQLite capacity errors return `507` and trigger the alert. Polls show a temporary warning for capacity held by other uploads. Reaching the system reserve triggers a modal, with repeat polling alerts suppressed after dismissal until capacity recovers.
 
 ## 大文件上传 / Large Uploads
 
@@ -121,6 +125,9 @@ If an upload cannot fit into usable disk space, the backend returns `507 Insuffi
 - 多文件请求中的已写入路径在整批元数据提交前保持“上传中”保护，避免后续大文件耗时较长时被后台清理。Written paths in a multi-file request remain protected until the batch metadata is committed, preventing cleanup while a later large file is still being received.
 
 ## 前端行为 / Frontend Behavior
+
+- 文本按完整 UTF-8 字节数校验。发送期间可继续编辑，响应只清空原草稿。复制失败时保留手动复制选区。Text limits apply to the complete UTF-8 payload. Edits made during sending survive the response. A failed copy leaves the source selected for manual copying.
+- 上传成功须收到完整的 `201` 文件列表。响应异常时保留选择并刷新列表供核对。上传、文本提交和列表同步分别管理，过时的列表响应会被忽略。Uploads require a complete `201` file list. An unexpected response preserves the selection and refreshes the list for verification. Uploads, text submission and polling run independently. Stale list responses are ignored.
 
 - 文件区恢复为单一原生标签区域，点击“选择文件”或区域空白处均可激活 `input[type=file]`。不设置 `accept` 或 `capture`，不提供类型筛选，不依赖安全上下文 API。The file area is restored to one native label: clicking its text or empty space activates the file input. It has no `accept`, `capture`, or type filter and needs no secure-context API.
 - 脚本对旧版可选控件保留空值检查和事件绑定，以兼容静态更新时尚未刷新的旧 HTML；当前页面不再渲染这些控件。The script retains null checks and event bindings for optional older controls during static updates; the current page no longer renders them.

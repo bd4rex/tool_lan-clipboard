@@ -14,7 +14,8 @@ LAN Clipboard is a lightweight local-network web tool for moving short text and 
 - 移动端使用“最近内容 / 发文本 / 发文件”视图切换，默认优先展示最近内容。
 - 默认保留 30 分钟，并保留 `2 小时`、`8 小时`、`24 小时`、`不自动删除` 选项。
 - 支持大文件上传，上传上限可配置。
-- 单次文件数量不能超过 `MAX_ITEMS`；超限请求整批拒绝并清理临时文件，不淘汰已有内容。
+- 设置条数上限时，超出 `MAX_ITEMS` 的上传会整批拒绝并清理临时文件，已有内容不受影响。
+- 文件名最多保留 160 个字符、255 个 UTF-8 字节。超长时优先保留扩展名。
 - 自动存储策略：内存足够时存在服务进程内存中，内存不足时流式写入硬盘。
 - 并发上传会预留内存或硬盘容量，避免多个请求重复使用同一份可用空间。
 - 正在写入硬盘的文件会受到清理保护，慢速多文件上传不会被误判为孤儿文件。
@@ -27,13 +28,14 @@ LAN Clipboard is a lightweight local-network web tool for moving short text and 
 
 - Share text snippets across computers on the same network.
 - Upload, list, download, and delete temporary files.
-- One Choose file button with an all-types default and optional document/archive filter, compatible with LAN HTTP.
+- One unrestricted file picker supports multiple files and drag-and-drop over LAN HTTP.
 - File cards show a live auto-deletion countdown, including permanent-retention and pending-cleanup states.
 - File retention can be extended by 30 minutes, 2 hours, 8 hours, or 24 hours.
 - Mobile view switching for recent content, text sending, and file uploads, with recent content shown first.
 - Default retention is 30 minutes, with options for 2 hours, 8 hours, 24 hours, or no automatic deletion.
 - Configurable large-file upload support.
-- A batch cannot exceed `MAX_ITEMS` files; oversized batches are rejected and their temporary files removed without evicting existing items.
+- When a count limit is set, batches exceeding `MAX_ITEMS` are rejected and cleaned up without evicting existing items.
+- Filenames are limited to 160 characters and 255 UTF-8 bytes. Shortening preserves the extension when possible.
 - Automatic storage strategy: keep files in process memory when enough memory is available, otherwise stream them to disk.
 - Concurrent uploads reserve memory or disk capacity so requests cannot claim the same free space.
 - Active disk writes are protected from orphan cleanup so slow multi-file uploads are not removed mid-request.
@@ -84,7 +86,7 @@ ACCESS_CODE=your-access-code MAX_UPLOAD_MB=5120 DEFAULT_TTL_HOURS=0.5 python3 se
 - `MAX_UPLOAD_MB`: 单次上传大小上限，默认 `50`。Upload size limit per request. Default: `50`.
 - `MAX_TEXT_MB`: 单条文本大小上限，默认 `2`。Text size limit per item. Default: `2`.
 - `DEFAULT_TTL_HOURS`: 默认保留小时数，默认 `0.5`。Default retention in hours. Default: `0.5`.
-- `MAX_ITEMS`: 最多保留条数，默认 `200`。Maximum number of retained items. Default: `200`.
+- `MAX_ITEMS` 默认最多保留 `200` 条，设为 `0` 时不限制条数。The default limit is `200` items. Set it to `0` for unlimited items.
 - `MEMORY_STORE_ENABLED`: 是否启用内存优先存储，默认 `1`。Enable memory-first file storage. Default: `1`.
 - `MEMORY_RESERVE_MB`: 至少给系统预留的可用内存，默认 `1024`。Keep at least this much available memory for the system. Default: `1024`.
 - `MEMORY_STORE_MAX_MB`: 允许进入内存的单次上传上限，默认 `0`，表示只按可用内存判断。Maximum upload size allowed for memory storage. Default: `0`, meaning no separate cap beyond available memory.

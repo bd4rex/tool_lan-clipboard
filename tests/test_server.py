@@ -6,6 +6,7 @@ import io
 import json
 import socket
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -15,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -217,6 +218,295 @@ class ServerTestCase(unittest.TestCase):
             headers={"X-CSRF-Token": server_module.CSRF_TOKEN, "Content-Length": "0"},
         )
         self.assertEqual(status, 200)
+
+    def test_second_process_cannot_purge_live_memory_even_on_another_port(self):
+        app = server_module
+        app.available_memory_bytes = lambda: 64 * 1024 ** 3
+        app.MEMORY_STORE_ENABLED = True
+        # Import in a second interpreter but point all storage at this test's sandbox.
+        script = """
+import sys
+from pathlib import Path
+import server
+server.DATA_DIR = Path(sys.argv.pop(1))
+server.UPLOAD_DIR = server.DATA_DIR / 'uploads'
+server.DB_PATH = server.DATA_DIR / 'clipboard.sqlite'
+server.run_server = lambda instance: None
+server.main()
+"""
+        with app.storage_owner():
+            body = b"original"
+            item = json.loads(self.upload_files([body])[2])["items"][0]
+            self.assertEqual(item["storageBackend"], "memory")
+            for port in (self.http_server.server_port, 0):
+                proc = subprocess.run(
+                    [sys.executable, "-B", "-c", script, str(app.DATA_DIR), "--host", "127.0.0.1", "--port", str(port)],
+                    cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=5,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("数据目录", proc.stderr)
+                self.assertEqual(self.request("GET", item["downloadUrl"])[2], body)
+        with app.storage_owner():
+            app.MEMORY_FILES.clear()
+            app.ensure_storage()
+        self.assertEqual(self.request("GET", item["downloadUrl"])[0], 404)
+
+    def test_rollback_preserves_old_payloads_for_trim_delete_clear_and_expiry(self):
+        app = server_module
+        app.available_memory_bytes = lambda: 64 * 1024 ** 3
+        headers = {"X-CSRF-Token": app.CSRF_TOKEN}
+        connect = sqlite3.connect
+        for memory in (False, True):
+            app.MEMORY_STORE_ENABLED = memory
+            item = json.loads(self.upload_files([b"original"])[2])["items"][0]
+            with connect(app.DB_PATH) as reader:
+                reader.execute("BEGIN")
+                reader.execute("SELECT * FROM items").fetchall()
+                # A real read transaction prevents the writer's COMMIT.
+                with patch.object(sqlite3, "connect", side_effect=lambda path, **kw: connect(path, timeout=0.05)), \
+                     patch.object(app, "MAX_ITEMS", 1):
+                    self.assertEqual(self.upload_files([b"replacement"])[0], 500)
+                    self.assertEqual(self.request("DELETE", "/api/items/" + item["id"], b"", headers)[0], 500)
+                    self.assertEqual(self.request("POST", "/api/clear", b"", headers)[0], 500)
+                    with patch.object(app.time, "time", return_value=item["expiresAt"] + 1):
+                        self.assertEqual(self.request("GET", "/api/items")[0], 500)
+            reader.close()
+            self.assertEqual(self.request("GET", item["downloadUrl"])[2], b"original")
+            self.assertEqual(len(app.MEMORY_FILES), int(memory))
+            self.assertEqual(len(list(app.UPLOAD_DIR.iterdir())), int(not memory))
+            self.assertEqual(self.request("POST", "/api/clear", b"", headers)[0], 200)
+            self.assert_no_upload_leftovers()
+
+    def test_unlink_failure_after_commit_is_retried_by_orphan_sweep(self):
+        app = server_module
+        app.MEMORY_STORE_ENABLED = False
+        old = self.insert_disk_file()
+        with patch.object(app, "MAX_ITEMS", 1), patch.object(app, "remove_upload", side_effect=OSError("busy")):
+            status, _, body = self.upload_files([b"keep new"])
+        self.assertEqual(status, 201)
+        self.assertTrue((app.UPLOAD_DIR / old).exists())
+        with patch.object(app, "ORPHAN_GRACE_SECONDS", 0):
+            app.cleanup_storage_once()
+        self.assertFalse((app.UPLOAD_DIR / old).exists())
+        self.assertEqual(self.request("GET", json.loads(body)["items"][0]["downloadUrl"])[2], b"keep new")
+
+    def test_full_batch_wins_after_delayed_lock_and_clock_rollback(self):
+        app = server_module
+        app.MEMORY_STORE_ENABLED = False
+        clock = [int(time.time())]
+        original = app.begin_storage_transaction
+        waiting, resume = threading.Event(), threading.Event()
+
+        def delay_first(conn):
+            if not waiting.is_set():
+                waiting.set()
+                if not resume.wait(3):
+                    raise RuntimeError("timed out")
+            original(conn)
+
+        with patch.object(app, "begin_storage_transaction", delay_first), \
+             patch.object(app.time, "time", side_effect=lambda: clock[0]), \
+             patch.object(app, "MAX_ITEMS", 200), ThreadPoolExecutor(1) as pool:
+            files = [f"file {index}".encode() for index in range(200)]
+            future = pool.submit(self.upload_files, files)
+            try:
+                self.assertTrue(waiting.wait(2))
+                clock[0] += 2
+                self.assertEqual(self.request("POST", "/api/text", b'{"content":"other"}',
+                                              {"X-CSRF-Token": app.CSRF_TOKEN})[0], 201)
+                clock[0] -= 1
+            finally:
+                resume.set()
+            status, _, response = future.result(timeout=5)
+            self.assertEqual(status, 201)
+            items = json.loads(response)["items"]
+            self.assertEqual(len(items), 200)
+            for item, expected in zip(items, files):
+                self.assertEqual(item["createdAt"], clock[0])
+                self.assertEqual(self.request("GET", item["downloadUrl"])[2], expected)
+
+    def test_text_limit_uses_decoded_utf8_bytes_not_json_escapes(self):
+        app = server_module
+        def submit(text):
+            return self.request("POST", "/api/text", json.dumps({"content": text}).encode(),
+                                {"X-CSRF-Token": app.CSRF_TOKEN})
+        for text in ("中" * 5000 + "end", '\n"\\' * 5000 + "end", "\x01" * 5000 + "end"):
+            with patch.object(app, "MAX_TEXT_BYTES", len(text.encode())):
+                status, _, body = submit(text)
+                self.assertEqual(status, 201)
+                self.assertEqual(json.loads(body)["item"]["content"], text)
+                self.assertEqual(submit(text + "!")[0], 413)
+
+    def test_disk_reservation_only_counts_outstanding_writes(self):
+        app = server_module
+        app.MEMORY_STORE_ENABLED = False
+        mib = 1024 ** 2
+        reader = app.ClipboardHandler.read_part_to_file
+        paused, resume = threading.Event(), threading.Event()
+
+        def usage():
+            used = sum(path.stat().st_size for path in app.UPLOAD_DIR.iterdir())
+            return {"total": 12*mib, "reserve": mib, "free": 12*mib-used, "usable": 11*mib-used, "used": used}
+
+        def pause(handler, *args):
+            result = reader(handler, *args)
+            if not paused.is_set():
+                paused.set()
+                if not resume.wait(3):
+                    raise RuntimeError("timed out")
+            return result
+
+        app.disk_usage_info = usage
+        with patch.object(app.ClipboardHandler, "read_part_to_file", pause), ThreadPoolExecutor(1) as pool:
+            future = pool.submit(self.upload_files, [b"x"*(8*mib), b"y"*(2*mib)])
+            try:
+                self.assertTrue(paused.wait(2))
+                config = json.loads(self.request("GET", "/api/config")[2])
+                self.assertLess(abs(config["diskUsableBytes"] - mib), 1024)
+                self.assertIsNone(app.reserve_upload_storage(2*mib))
+                self.assertEqual(self.upload_files([b"x"*1024])[0], 201)
+            finally:
+                resume.set()
+            self.assertEqual(future.result(timeout=4)[0], 201)
+        self.assertEqual(app.storage_reservation_info(), (0, 0))
+
+    def test_partial_file_reservation_tracks_blocks_on_both_backends(self):
+        app = server_module
+        app.available_memory_bytes = lambda: 64 * 1024 ** 3
+        block_size = 1024 * 1024
+        data = b"x" * (5 * block_size)
+        wire_size = len(multipart_body([data])[0])
+        original = app.StorageReservation.write_block
+        for memory in (True, False):
+            app.MEMORY_STORE_ENABLED = memory
+            written = 0
+            snapshots = []
+
+            def observe(reservation, write, block):
+                nonlocal written
+                original(reservation, write, block)
+                written += len(block)
+                snapshots.append((written, app.storage_reservation_info()))
+
+            with patch.object(app.StorageReservation, "write_block", observe):
+                self.assertEqual(self.upload_files([data])[0], 201)
+            self.assertGreater(len(snapshots), 1)
+            self.assertEqual(written, len(data))
+            reserved = int(wire_size * app.MEMORY_SAFETY_MULTIPLIER) if memory else wire_size
+            for count, snapshot in snapshots:
+                self.assertEqual(snapshot, (reserved-count, 0) if memory else (0, reserved-count))
+            self.assertEqual(app.storage_reservation_info(), (0, 0))
+
+    def test_memory_available_already_reflects_resident_files(self):
+        app = server_module
+        app.MEMORY_STORE_ENABLED = True
+        app.MEMORY_STORE_MAX_BYTES = 0
+        app.available_memory_bytes = lambda: 800
+        app.MEMORY_RESERVE_BYTES = 100
+        app.MEMORY_SAFETY_MULTIPLIER = 1.25
+        app.MEMORY_FILES["old"] = {"size": 400}
+        self.assertTrue(app.should_store_in_memory(300))
+        self.assertFalse(app.should_store_in_memory(300, 400))
+
+    def test_batch_payload_budget_is_shared_by_memory_and_disk(self):
+        app = server_module
+        app.available_memory_bytes = lambda: 64 * 1024 ** 3
+        with patch.object(app, "MAX_UPLOAD_BYTES", 1024):
+            for memory in (False, True):
+                app.MEMORY_STORE_ENABLED = memory
+                self.assertEqual(self.upload_files([b"a"*800, b"b"*800])[0], 413)
+                self.assert_no_upload_leftovers()
+                self.assertEqual(self.upload_files([b"a"*800, b"b"*224])[0], 201)
+                self.request("POST", "/api/clear", b"", {"X-CSRF-Token": app.CSRF_TOKEN})
+
+    def test_second_buffer_memory_error_cleans_whole_batch(self):
+        app = server_module
+        app.MEMORY_STORE_ENABLED = True
+        app.available_memory_bytes = lambda: 64 * 1024 ** 3
+        reader = app.ClipboardHandler.read_part_to_buffer
+
+        def fail_second(handler, *args):
+            if app.MEMORY_FILES:
+                raise MemoryError()
+            return reader(handler, *args)
+
+        with patch.object(app.ClipboardHandler, "read_part_to_buffer", fail_second):
+            self.assertEqual(self.upload_files([b"first", b"second"])[0], 503)
+        self.assert_no_upload_leftovers()
+
+    def test_unchanged_poll_omits_text_and_updates_tokens_until_list_changes(self):
+        app = server_module
+        app.ACCESS_CODE = "test"
+        headers = {"X-Access-Code": "test", "X-CSRF-Token": app.CSRF_TOKEN}
+        now = int(time.time())
+        self.insert_disk_file("test", expires_at=now + 600)
+        text = "a" * (1024 * 1024)
+        self.assertEqual(self.request("POST", "/api/text", json.dumps({"content": text}).encode(), headers)[0], 201)
+
+        def poll(version=""):
+            return json.loads(self.request("GET", "/api/items?version=" + version, headers=headers)[2])
+
+        initial = poll()
+        self.assertEqual(initial["items"][0]["content"], text)
+        with patch.object(app.time, "time", return_value=now + 5):
+            small = poll(initial["version"])
+            self.assertTrue(small["unchanged"])
+            self.assertNotIn("items", small)
+            self.assertLess(len(json.dumps(small)), 1024)
+            self.assertEqual(small["serverTime"], now + 5)
+            url = small["downloads"][0]["downloadUrl"]
+            self.assertNotEqual(url, initial["items"][1]["downloadUrl"])
+            self.assertEqual(self.request("GET", url)[0], 200)
+        self.request("POST", "/api/items/test/extend", b'{"seconds":1800}', headers)
+        changed = poll(initial["version"])
+        self.assertEqual(changed["items"][1]["expiresAt"], now + 2400)
+        self.request("DELETE", "/api/items/" + changed["items"][0]["id"], b"", headers)
+        deleted = poll(changed["version"])
+        self.assertEqual(len(deleted["items"]), 1)
+        with patch.object(app.time, "time", return_value=now + 2401):
+            self.assertEqual(poll(deleted["version"])["items"], [])
+
+    def test_sqlite_full_and_other_commit_errors_clean_new_batch(self):
+        app = server_module
+        app.available_memory_bytes = lambda: 64 * 1024 ** 3
+        original = app.db
+
+        @contextmanager
+        def failed_commit():
+            with original() as conn:
+                yield conn
+                raise failure
+
+        full = sqlite3.OperationalError("full")
+        full.sqlite_errorcode = 13
+        for memory in (True, False):
+            app.MEMORY_STORE_ENABLED = memory
+            for failure, status in ((full, 507), (sqlite3.OperationalError("database or disk is full"), 507),
+                                    (sqlite3.OperationalError("locked"), 500)):
+                with patch.object(app, "db", failed_commit):
+                    self.assertEqual(self.upload_files([b"test"])[0], status)
+                self.assert_no_upload_leftovers()
+
+    def test_response_disconnect_after_commit_keeps_uploaded_file(self):
+        app = server_module
+        app.available_memory_bytes = lambda: 64 * 1024 ** 3
+        with patch.object(app.ClipboardHandler, "send_json", side_effect=BrokenPipeError()), \
+             patch.object(self.http_server, "handle_error"):
+            with self.assertRaises(http.client.RemoteDisconnected):
+                self.upload_files([b"still here"])
+        items = json.loads(self.request("GET", "/api/items")[2])["items"]
+        self.assertEqual(self.request("GET", items[0]["downloadUrl"])[2], b"still here")
+        self.assertEqual(app.storage_reservation_info(), (0, 0))
+
+    def test_post_commit_cleanup_error_cannot_discard_new_file(self):
+        app = server_module
+        app.MEMORY_STORE_ENABLED = False
+        self.insert_disk_file()
+        with patch.object(app, "MAX_ITEMS", 1), patch.object(app, "remove_item_storage", side_effect=MemoryError()):
+            self.assertEqual(self.upload_files([b"committed"])[0], 201)
+        rows = json.loads(self.request("GET", "/api/items")[2])["items"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(self.request("GET", rows[0]["downloadUrl"])[2], b"committed")
 
     def test_item_list_includes_server_time_for_countdowns(self):
         before = time.time()
@@ -493,6 +783,65 @@ class ServerTestCase(unittest.TestCase):
         self.assertEqual(status, 507, payload)
         self.assertEqual(len(calls), 2)
         self.assert_no_upload_leftovers()
+
+    def test_failed_upload_releases_storage_before_sending_response(self):
+        app = server_module
+        app.available_memory_bytes = lambda: 64 * 1024 ** 3
+        send_error = app.ClipboardHandler.send_error_json
+        snapshots = []
+
+        def observe(handler, status, message):
+            snapshots.append((status, set(app.IN_FLIGHT_UPLOAD_NAMES), app.storage_reservation_info()))
+            return send_error(handler, status, message)
+
+        with patch.object(app.ClipboardHandler, "send_error_json", observe):
+            for memory in (False, True):
+                app.MEMORY_STORE_ENABLED = memory
+                with patch.object(app, "MAX_UPLOAD_BYTES", 1024):
+                    self.assertEqual(self.upload_files([b"x" * 1025])[0], 413)
+            app.MEMORY_STORE_ENABLED = False
+            for error, expected in ((OSError(errno.ENOSPC, "full"), 507), (OSError("write"), 500)):
+                with patch.object(app.ClipboardHandler, "read_part_to_file", side_effect=error):
+                    self.assertEqual(self.upload_files([b"disk"])[0], expected)
+            app.MEMORY_STORE_ENABLED = True
+            with patch.object(app.ClipboardHandler, "read_part_to_buffer", side_effect=MemoryError()):
+                self.assertEqual(self.upload_files([b"memory"])[0], 503)
+        self.assertEqual(snapshots, [(code, set(), (0, 0)) for code in (413, 413, 507, 500, 503)])
+        self.assert_no_upload_leftovers()
+
+    def test_long_names_keep_extension_in_list_and_download(self):
+        app = server_module
+        app.available_memory_bytes = lambda: 64 * 1024 ** 3
+        for memory in (False, True):
+            app.MEMORY_STORE_ENABLED = memory
+            for stem, suffix in (("a" * 160, ".xlsx"), ("资料" * 95, ".PDF"), ("b" * 200, ".tar.gz")):
+                with self.subTest(memory=memory, suffix=suffix):
+                    body, headers = multipart_body([b"data"])
+                    body = body.replace(b"file-0.bin", (stem + suffix).encode())
+                    headers["Content-Length"] = str(len(body))
+                    status, _, response = self.request("POST", "/api/upload", body, headers)
+                    self.assertEqual(status, 201)
+                    item = json.loads(response)["items"][0]
+                    name = item["filename"]
+                    self.assertLessEqual(len(name), 160)
+                    self.assertLessEqual(len(name.encode()), 255)
+                    self.assertTrue(name.endswith(suffix))
+                    self.assertTrue(name.startswith(stem[0]))
+                    listed = json.loads(self.request("GET", "/api/items")[2])["items"][0]
+                    self.assertEqual(listed["filename"], name)
+                    status, headers, data = self.request("GET", item["downloadUrl"])
+                    self.assertEqual((status, data), (200, b"data"))
+                    encoded = headers["content-disposition"].split("filename*=UTF-8''")[1]
+                    self.assertEqual(unquote(encoded), name)
+
+    def test_filename_limit_keeps_short_and_extensionless_names_safe(self):
+        safe = server_module.safe_filename
+        self.assertEqual(safe("report.v1.xlsx"), "report.v1.xlsx")
+        self.assertEqual(safe("x" * 156 + ".pdf"), "x" * 156 + ".pdf")
+        self.assertEqual(safe("a" * 180), "a" * 160)
+        self.assertEqual(safe("../file.\r\nzip"), "file.zip")
+        self.assertEqual(safe(" . "), "download")
+        self.assertLessEqual(len(safe("a." + "x" * 200)), 160)
 
     def test_over_size_upload_removes_partial_file(self):
         server_module.MEMORY_STORE_ENABLED = False

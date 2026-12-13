@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
 import hmac
 import json
 import mimetypes
@@ -73,16 +74,47 @@ class StorageReservation:
     amount: int
     released: bool = False
 
-    def release(self) -> None:
+    def _consume(self, count: int) -> None:
         global DISK_RESERVED_BYTES, MEMORY_RESERVED_BYTES
+        used = min(count, self.amount)
+        self.amount -= used
+        if self.backend == "memory":
+            MEMORY_RESERVED_BYTES -= used
+        else:
+            DISK_RESERVED_BYTES -= used
+
+    def release(self) -> None:
         with STORAGE_RESERVATION_LOCK:
             if self.released:
                 return
-            if self.backend == "memory":
-                MEMORY_RESERVED_BYTES = max(0, MEMORY_RESERVED_BYTES - self.amount)
-            else:
-                DISK_RESERVED_BYTES = max(0, DISK_RESERVED_BYTES - self.amount)
+            self._consume(self.amount)
             self.released = True
+
+    def write_block(self, write: Callable[[bytearray], object], block: bytearray) -> None:
+        # Exclude capacity snapshots between materializing bytes and retiring their reservation.
+        with STORAGE_RESERVATION_LOCK:
+            write(block)
+            self._consume(len(block))
+
+
+@contextmanager
+def storage_owner() -> Iterator[None]:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    # Keep the same lock file across restarts. Closing the descriptor releases it.
+    with (DATA_DIR / ".server.lock").open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                raise
+            raise SystemExit("数据目录已被另一个中转站进程占用") from exc
+        yield
 
 
 def ensure_storage() -> None:
@@ -138,8 +170,20 @@ def json_bytes(payload: object) -> bytes:
 def safe_filename(filename: str | None) -> str:
     cleaned = Path(filename or "download").name
     cleaned = "".join(ch for ch in cleaned if ch >= " " and ch not in {'"', "'", "\\", "/"})
-    cleaned = cleaned.strip(" .")
-    return cleaned[:160] or "download"
+    cleaned = cleaned.strip(" .") or "download"
+    if len(cleaned) <= 160 and len(cleaned.encode("utf-8")) <= 255:
+        return cleaned
+
+    # Reserve space for the suffix before shortening the stem, including on UTF-8 filesystems.
+    suffix = Path(cleaned).suffix
+    if cleaned.lower().endswith((".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst")):
+        suffix = cleaned[-(len(suffix) + 4):]
+    if len(suffix) >= 160 or len(suffix.encode("utf-8")) > 251:
+        suffix = ""
+    stem = cleaned.removesuffix(suffix)[:160 - len(suffix)]
+    budget = 255 - len(suffix.encode("utf-8"))
+    stem = stem.encode("utf-8")[:budget].decode("utf-8", errors="ignore")
+    return stem.rstrip(" .") + suffix
 
 
 def parse_multipart_boundary(content_type: str) -> bytes | None:
@@ -223,11 +267,6 @@ def stored_path(stored_name: str | None) -> Path | None:
     return path
 
 
-def memory_files_size() -> int:
-    with MEMORY_FILES_LOCK:
-        return sum(int(entry.get("size", 0)) for entry in MEMORY_FILES.values())
-
-
 def available_memory_bytes() -> int | None:
     meminfo = Path("/proc/meminfo")
     if meminfo.is_file():
@@ -286,7 +325,7 @@ def should_store_in_memory(content_length: int, in_flight_reserved: int = 0) -> 
     if available is None:
         return False
     needed = int(content_length * MEMORY_SAFETY_MULTIPLIER)
-    return available - MEMORY_RESERVE_BYTES - memory_files_size() - in_flight_reserved >= needed
+    return available - MEMORY_RESERVE_BYTES - in_flight_reserved >= needed
 
 
 def reserve_upload_storage(content_length: int) -> StorageReservation | None:
@@ -391,39 +430,55 @@ def remove_item_storage(row: sqlite3.Row) -> None:
         remove_upload(row["stored_name"])
 
 
-def cleanup_expired(conn: sqlite3.Connection) -> None:
-    begin_storage_transaction(conn)
+@contextmanager
+def storage_transaction() -> Iterator[tuple[sqlite3.Connection, list[sqlite3.Row]]]:
+    # Only dispose of old payloads after the outer SQLite commit succeeds.
+    retired: list[sqlite3.Row] = []
+    with db() as conn:
+        begin_storage_transaction(conn)
+        yield conn, retired
+    reclaim_storage(retired)
+
+
+def reclaim_storage(retired: list[sqlite3.Row]) -> None:
+    for row in retired:
+        try:
+            remove_item_storage(row)
+        except (OSError, MemoryError) as exc:
+            # Unreferenced disk files will be retried by the orphan sweep.
+            print(f"文件回收推迟: {exc}")
+
+
+def cleanup_expired(conn: sqlite3.Connection, retired: list[sqlite3.Row]) -> None:
     now = int(time.time())
     rows = conn.execute(
         "SELECT id, stored_name, storage_backend FROM items WHERE expires_at IS NOT NULL AND expires_at <= ?",
         (now,),
     ).fetchall()
-    for row in rows:
-        remove_item_storage(row)
+    retired.extend(rows)
     conn.execute("DELETE FROM items WHERE expires_at IS NOT NULL AND expires_at <= ?", (now,))
 
 
-def trim_items(conn: sqlite3.Connection) -> None:
+def trim_items(conn: sqlite3.Connection, retired: list[sqlite3.Row]) -> None:
     if MAX_ITEMS <= 0:
         return
-    begin_storage_transaction(conn)
+    # Writer order is stable even when the wall clock jumps backwards.
     rows = conn.execute(
         """
         SELECT id, stored_name, storage_backend
         FROM items
         WHERE id NOT IN (
-            SELECT id FROM items ORDER BY created_at DESC, rowid DESC LIMIT ?
+            SELECT id FROM items ORDER BY rowid DESC LIMIT ?
         )
         """,
         (MAX_ITEMS,),
     ).fetchall()
-    for row in rows:
-        remove_item_storage(row)
+    retired.extend(rows)
     conn.execute(
         """
         DELETE FROM items
         WHERE id NOT IN (
-            SELECT id FROM items ORDER BY created_at DESC, rowid DESC LIMIT ?
+            SELECT id FROM items ORDER BY rowid DESC LIMIT ?
         )
         """,
         (MAX_ITEMS,),
@@ -462,9 +517,11 @@ def cleanup_orphan_files(conn: sqlite3.Connection) -> None:
 
 
 def cleanup_storage_once() -> None:
+    with storage_transaction() as (conn, retired):
+        cleanup_expired(conn, retired)
+        trim_items(conn, retired)
+    # Never sweep paths whose metadata removal can still roll back.
     with db() as conn:
-        cleanup_expired(conn)
-        trim_items(conn)
         cleanup_orphan_files(conn)
 
 
@@ -482,7 +539,7 @@ def expires_from_value(value: object, now: int) -> int | None:
     else:
         try:
             seconds = int(float(value))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             seconds = DEFAULT_TTL_SECONDS
     if seconds <= 0:
         return None
@@ -525,6 +582,20 @@ def get_lan_ip() -> str | None:
 class ClipboardHandler(BaseHTTPRequestHandler):
     server_version = "LanClipboard/1.0"
 
+    def handle_one_request(self) -> None:
+        try:
+            super().handle_one_request()
+        except sqlite3.Error as exc:
+            self.close_connection = True
+            # Python 3.10 lacks sqlite_errorcode.
+            if getattr(exc, "sqlite_errorcode", None) == getattr(sqlite3, "SQLITE_FULL", 13) or (
+                "database or disk is full" in str(exc).lower()
+            ):
+                self.send_error_json(HTTPStatus.INSUFFICIENT_STORAGE, "数据库空间不足，无法保存内容")
+            else:
+                self.log_error("数据库操作失败: %s", exc)
+                self.send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "数据库操作失败，请稍后重试")
+
     def do_OPTIONS(self) -> None:
         origin = self.headers.get("Origin", "").rstrip("/")
         if origin and origin not in CORS_ALLOWED_ORIGINS:
@@ -539,8 +610,9 @@ class ClipboardHandler(BaseHTTPRequestHandler):
         if path == "/health":
             return self.send_json({"ok": True})
         if path == "/api/config":
-            disk_info = disk_usage_info()
-            memory_reserved, disk_reserved = storage_reservation_info()
+            with STORAGE_RESERVATION_LOCK:
+                disk_info = disk_usage_info()
+                memory_reserved, disk_reserved = storage_reservation_info()
             disk_usable = max(0, disk_info["usable"] - disk_reserved)
             return self.send_json(
                 {
@@ -568,7 +640,7 @@ class ClipboardHandler(BaseHTTPRequestHandler):
         if path == "/api/items":
             if not self.require_auth(parsed):
                 return
-            return self.handle_list_items()
+            return self.handle_list_items(parse_qs(parsed.query).get("version", [""])[0])
         if path.startswith("/download/"):
             raw_id = path.removeprefix("/download/")
             item_id = unquote(raw_id)
@@ -747,16 +819,54 @@ class ClipboardHandler(BaseHTTPRequestHandler):
         )
         return bytes(data), is_done
 
+    def read_file_part(
+        self,
+        boundary_line: bytes,
+        closing_boundary_line: bytes,
+        remaining: list[int],
+        max_bytes: int,
+        reservation: StorageReservation | None,
+        write: Callable[[bytearray], object],
+    ) -> tuple[int, bool]:
+        # Collect short lines outside the lock. Never hold it while waiting for the network.
+        block = bytearray()
+
+        def flush() -> None:
+            if not block:
+                return
+            if reservation:
+                reservation.write_block(write, block)
+            else:
+                write(block)
+            block.clear()
+
+        def collect(chunk: bytes) -> None:
+            block.extend(chunk)
+            if len(block) >= STREAM_CHUNK_BYTES:
+                flush()
+
+        result = self.read_part(
+            boundary_line, closing_boundary_line, remaining, max_bytes, collect, "单次上传总大小超过限制"
+        )
+        flush()
+        return result
+
     def read_part_to_file(
         self,
         target: Path,
         boundary_line: bytes,
         closing_boundary_line: bytes,
         remaining: list[int],
+        max_bytes: int,
+        reservation: StorageReservation,
     ) -> tuple[int, bool]:
         with target.open("wb") as file_obj:
-            return self.read_part(
-                boundary_line, closing_boundary_line, remaining, MAX_UPLOAD_BYTES, file_obj.write, "文件超过大小限制"
+            def write(block: bytearray) -> None:
+                file_obj.write(block)
+                file_obj.flush()
+
+            return self.read_file_part(
+                boundary_line, closing_boundary_line, remaining, max_bytes, reservation, write
             )
 
     def read_part_to_buffer(
@@ -765,24 +875,37 @@ class ClipboardHandler(BaseHTTPRequestHandler):
         closing_boundary_line: bytes,
         remaining: list[int],
         max_bytes: int,
+        reservation: StorageReservation | None = None,
     ) -> tuple[bytearray, bool]:
         data = bytearray()
-        _, is_done = self.read_part(
-            boundary_line, closing_boundary_line, remaining, max_bytes, data.extend, "文件超过大小限制"
+        _, is_done = self.read_file_part(
+            boundary_line, closing_boundary_line, remaining, max_bytes, reservation, data.extend
         )
         return data, is_done
 
-    def handle_list_items(self) -> None:
-        with db() as conn:
-            cleanup_expired(conn)
-            rows = conn.execute(
-                "SELECT * FROM items ORDER BY created_at DESC, rowid DESC LIMIT ?",
-                (MAX_ITEMS if MAX_ITEMS > 0 else -1,),
+    def handle_list_items(self, known_version: str = "") -> None:
+        limit = (MAX_ITEMS if MAX_ITEMS > 0 else -1,)
+        with storage_transaction() as (conn, retired):
+            cleanup_expired(conn, retired)
+            # Payloads are immutable. Only order, membership and expiry can change.
+            summary = conn.execute(
+                "SELECT id, kind, expires_at FROM items ORDER BY rowid DESC LIMIT ?", limit
             ).fetchall()
-        self.send_json({"items": [item_to_dict(row) for row in rows], "serverTime": time.time()})
+            version = hashlib.sha256(json_bytes([tuple(row) for row in summary])).hexdigest()
+            if known_version != version:
+                rows = conn.execute("SELECT * FROM items ORDER BY rowid DESC LIMIT ?", limit).fetchall()
+        if known_version == version:
+            downloads = [
+                {"id": row["id"], "downloadUrl": make_download_url(row["id"])}
+                for row in summary if row["kind"] == "file"
+            ]
+            self.send_json({"version": version, "unchanged": True, "downloads": downloads, "serverTime": time.time()})
+        else:
+            self.send_json({"version": version, "items": [item_to_dict(row) for row in rows], "serverTime": time.time()})
 
     def handle_add_text(self) -> None:
-        body = self.read_limited_body(MAX_TEXT_BYTES + 4096)
+        # A single byte can take six JSON bytes as a Unicode escape.
+        body = self.read_limited_body(6 * MAX_TEXT_BYTES + 4096)
         if body is None:
             return
         try:
@@ -790,17 +913,22 @@ class ClipboardHandler(BaseHTTPRequestHandler):
         except (UnicodeDecodeError, json.JSONDecodeError):
             return self.send_error_json(HTTPStatus.BAD_REQUEST, "JSON 格式不正确")
 
-        content = str(payload.get("content", ""))
+        if not isinstance(payload, dict) or not isinstance(payload.get("content"), str):
+            return self.send_error_json(HTTPStatus.BAD_REQUEST, "文本格式不正确")
+        content = payload["content"]
         if not content.strip():
             return self.send_error_json(HTTPStatus.BAD_REQUEST, "文本不能为空")
-        size = len(content.encode("utf-8"))
+        try:
+            size = len(content.encode("utf-8"))
+        except UnicodeEncodeError:
+            return self.send_error_json(HTTPStatus.BAD_REQUEST, "文本编码无效")
         if size > MAX_TEXT_BYTES:
             return self.send_error_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "文本超过大小限制")
 
-        now = int(time.time())
         item_id = uuid.uuid4().hex
-        with db() as conn:
-            cleanup_expired(conn)
+        with storage_transaction() as (conn, retired):
+            cleanup_expired(conn, retired)
+            now = int(time.time())
             conn.execute(
                 """
                 INSERT INTO items (id, kind, text, size, created_at, expires_at)
@@ -808,7 +936,7 @@ class ClipboardHandler(BaseHTTPRequestHandler):
                 """,
                 (item_id, content, size, now, expires_from_value(payload.get("expiresInSeconds"), now)),
             )
-            trim_items(conn)
+            trim_items(conn, retired)
             row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
         self.send_json({"item": item_to_dict(row)}, HTTPStatus.CREATED)
 
@@ -834,38 +962,41 @@ class ClipboardHandler(BaseHTTPRequestHandler):
         if reservation is None:
             message = "内存和硬盘可用空间均不足，无法保存本次上传。请删除旧文件、等待自动清理，或扩容后再试。"
             return self.send_error_json(HTTPStatus.INSUFFICIENT_STORAGE, message)
-        try:
-            return self.handle_reserved_upload(content_length, boundary, reservation.backend)
-        finally:
-            reservation.release()
-
-    def handle_reserved_upload(self, content_length: int, boundary: bytes, storage_backend: str) -> None:
         protected_names: set[str] = set()
         try:
-            return self.handle_reserved_upload_protected(
-                content_length,
-                boundary,
-                storage_backend,
-                protected_names,
-            )
-        finally:
-            release_in_flight_uploads(protected_names)
+            try:
+                created = self.handle_reserved_upload(content_length, boundary, reservation, protected_names)
+            finally:
+                release_in_flight_uploads(protected_names)
+                reservation.release()
+        except ValueError as exc:
+            return self.send_error_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(exc))
+        except MemoryError:
+            return self.send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, "内存不足，请稍后重试")
+        except OSError as exc:
+            if exc.errno == errno.ENOSPC:
+                return self.send_error_json(HTTPStatus.INSUFFICIENT_STORAGE, "硬盘已满，文件写入失败")
+            return self.send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "文件写入失败")
+        if not created:
+            return self.send_error_json(HTTPStatus.BAD_REQUEST, "没有收到文件")
+        self.send_json({"items": created}, HTTPStatus.CREATED)
 
-    def handle_reserved_upload_protected(
+    def handle_reserved_upload(
         self,
         content_length: int,
         boundary: bytes,
-        storage_backend: str,
+        reservation: StorageReservation,
         protected_names: set[str],
-    ) -> None:
+    ) -> list[dict[str, object]]:
         remaining = [content_length]
         boundary_line = b"--" + boundary
         closing_boundary_line = boundary_line + b"--"
         fields: dict[str, str] = {}
         files: list[dict[str, object]] = []
-        written_paths: list[Path] = []
         memory_ids: list[str] = []
-        use_memory = storage_backend == "memory"
+        use_memory = reservation.backend == "memory"
+        budget = MAX_UPLOAD_BYTES
+        committed = False
 
         try:
             first_line = self.read_upload_line(remaining)
@@ -890,28 +1021,31 @@ class ClipboardHandler(BaseHTTPRequestHandler):
                             boundary_line,
                             closing_boundary_line,
                             remaining,
-                            MAX_UPLOAD_BYTES,
+                            budget,
+                            reservation,
                         )
                         size = len(data)
+                        memory_ids.append(item_id)
                         with MEMORY_FILES_LOCK:
                             MEMORY_FILES[item_id] = {"data": data, "size": size, "created_at": time.time()}
-                        memory_ids.append(item_id)
                     else:
                         stored_name = f"{item_id}.bin"
                         upload_path = stored_path(stored_name)
                         if not upload_path:
                             raise ValueError("文件路径创建失败")
-                        protect_in_flight_upload(stored_name)
                         protected_names.add(stored_name)
-                        written_paths.append(upload_path)
+                        protect_in_flight_upload(stored_name)
                         size, is_done = self.read_part_to_file(
                             upload_path,
                             boundary_line,
                             closing_boundary_line,
                             remaining,
+                            budget,
+                            reservation,
                         )
                     if size <= 0:
                         raise ValueError("不能上传空文件")
+                    budget -= size
                     files.append(
                         {
                             "id": item_id,
@@ -931,30 +1065,14 @@ class ClipboardHandler(BaseHTTPRequestHandler):
                     )
                     if name:
                         fields[name] = value_bytes.decode("utf-8", errors="replace")
-        except ValueError as exc:
-            for path in written_paths:
-                path.unlink(missing_ok=True)
-            for item_id in memory_ids:
-                remove_memory_file(item_id)
-            return self.send_error_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(exc))
-        except OSError as exc:
-            for path in written_paths:
-                path.unlink(missing_ok=True)
-            for item_id in memory_ids:
-                remove_memory_file(item_id)
-            if exc.errno == errno.ENOSPC:
-                message = "硬盘已满，文件写入失败。请删除旧文件、等待自动清理，或扩容后再试。"
-                return self.send_error_json(HTTPStatus.INSUFFICIENT_STORAGE, message)
-            return self.send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "文件写入失败")
-
-        if not files:
-            return self.send_error_json(HTTPStatus.BAD_REQUEST, "没有收到文件")
-
-        now = int(time.time())
-        created: list[dict[str, object]] = []
-        try:
+            if not files:
+                return []
+            created: list[dict[str, object]] = []
+            retired: list[sqlite3.Row] = []
             with db() as conn:
-                cleanup_expired(conn)
+                begin_storage_transaction(conn)
+                cleanup_expired(conn, retired)
+                now = int(time.time())
                 for file_info in files:
                     conn.execute(
                         """
@@ -974,38 +1092,42 @@ class ClipboardHandler(BaseHTTPRequestHandler):
                             expires_from_value(fields.get("expiresInSeconds"), now),
                         ),
                     )
+                trim_items(conn, retired)
+                for file_info in files:
                     row = conn.execute("SELECT * FROM items WHERE id = ?", (file_info["id"],)).fetchone()
+                    if row is None:
+                        raise sqlite3.IntegrityError("未能完整保存本批文件")
                     created.append(item_to_dict(row))
-                trim_items(conn)
-        except sqlite3.Error:
-            for path in written_paths:
-                path.unlink(missing_ok=True)
-            for item_id in memory_ids:
-                remove_memory_file(item_id)
-            return self.send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "记录文件失败")
-        self.send_json({"items": created}, HTTPStatus.CREATED)
+            committed = True
+            reclaim_storage(retired)
+            return created
+        finally:
+            if not committed:
+                for item_id in memory_ids:
+                    remove_memory_file(item_id)
+                for name in protected_names:
+                    try:
+                        remove_upload(name)
+                    except OSError as exc:
+                        print(f"临时文件回收推迟: {exc}")
 
     def handle_delete(self, raw_id: str) -> None:
         item_id = unquote(raw_id)
-        with db() as conn:
-            begin_storage_transaction(conn)
+        with storage_transaction() as (conn, retired):
             row = conn.execute(
                 "SELECT id, stored_name, storage_backend FROM items WHERE id = ?",
                 (item_id,),
             ).fetchone()
             if row:
-                remove_item_storage(row)
+                retired.append(row)
                 conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
         if not row:
             return self.send_error_json(HTTPStatus.NOT_FOUND, "内容不存在")
         self.send_json({"ok": True})
 
     def handle_clear(self) -> None:
-        with db() as conn:
-            begin_storage_transaction(conn)
-            rows = conn.execute("SELECT id, stored_name, storage_backend FROM items").fetchall()
-            for row in rows:
-                remove_item_storage(row)
+        with storage_transaction() as (conn, retired):
+            retired.extend(conn.execute("SELECT id, stored_name, storage_backend FROM items WHERE kind = 'file'"))
             conn.execute("DELETE FROM items")
         self.send_json({"ok": True})
 
@@ -1023,8 +1145,8 @@ class ClipboardHandler(BaseHTTPRequestHandler):
 
         item_id = unquote(raw_id)
         error = None
-        with db() as conn:
-            cleanup_expired(conn)
+        with storage_transaction() as (conn, retired):
+            cleanup_expired(conn, retired)
             now = int(time.time())
             row = conn.execute(
                 "SELECT * FROM items WHERE id = ? AND kind = 'file'",
@@ -1047,8 +1169,8 @@ class ClipboardHandler(BaseHTTPRequestHandler):
 
     def handle_download(self, raw_id: str) -> None:
         item_id = unquote(raw_id)
-        with db() as conn:
-            cleanup_expired(conn)
+        with storage_transaction() as (conn, retired):
+            cleanup_expired(conn, retired)
             row = conn.execute("SELECT * FROM items WHERE id = ? AND kind = 'file'", (item_id,)).fetchone()
         if not row:
             return self.send_error_json(HTTPStatus.NOT_FOUND, "文件不存在或已过期")
@@ -1183,8 +1305,12 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=int(os.getenv("PORT", "8765")))
     args = parser.parse_args()
 
-    ensure_storage()
-    server = ThreadingHTTPServer((args.host, args.port), ClipboardHandler)
+    with storage_owner(), ThreadingHTTPServer((args.host, args.port), ClipboardHandler) as server:
+        ensure_storage()
+        run_server(server)
+
+
+def run_server(server: ThreadingHTTPServer) -> None:
     cleanup_stop_event = threading.Event()
     cleanup_thread = threading.Thread(
         target=cleanup_worker,
@@ -1211,8 +1337,7 @@ def main() -> None:
         print("\n正在停止服务")
     finally:
         cleanup_stop_event.set()
-        cleanup_thread.join(timeout=2)
-        server.server_close()
+        cleanup_thread.join()
 
 
 if __name__ == "__main__":

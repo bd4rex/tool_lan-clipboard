@@ -48,11 +48,14 @@ class FilePickerMarkupTestCase(unittest.TestCase):
     def test_original_drop_zone_is_a_native_label(self):
         self.assertEqual(self.page.tags_by_id["dropZone"], "label")
 
+    def test_textarea_does_not_silently_truncate_pasted_text(self):
+        self.assertNotIn("maxlength", self.page.by_id["textInput"])
+
     def test_assets_are_same_origin_and_cache_versioned_together(self):
         self.assertEqual(len(self.page.assets), 2)
         for asset in self.page.assets:
             self.assertTrue(asset.startswith("/static/"))
-            self.assertTrue(asset.endswith("?v=20260915-universal-picker"))
+            self.assertTrue(asset.endswith("?v=20261213-transfer"))
 
 
 if __name__ == "__main__":

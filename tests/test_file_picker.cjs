@@ -54,13 +54,16 @@ function setup({ legacyFilters = false } = {}) {
     setRequestHeader(name, value) { this.headers[name] = value; }
     getResponseHeader() { return "application/json"; }
     send(form) { this.form = form; uploads.push(this); }
-    async finish(status = 201, body = {}) {
+    async finish(status = 201, body = { items: this.form.getAll("file").map((file, index) => ({
+      kind: "file", id: String(index), size: file.size, downloadUrl: "/download/" + index,
+    })) }) {
       this.status = status;
       this.responseText = JSON.stringify(body);
       await this.emit("load");
     }
   }
   const context = vm.createContext({
+    CSS: { escape: (value) => value },
     document: { querySelector: get, querySelectorAll: () => [] },
     localStorage: { getItem: () => "", setItem() {} },
     window: { matchMedia: () => ({ matches: false }) },
@@ -71,6 +74,8 @@ function setup({ legacyFilters = false } = {}) {
     setTimeout() {}, clearTimeout() {}, setInterval() {},
   });
   vm.runInContext(source, context);
+  const refresh = context.refreshItems;
+  const loadConfig = context.loadConfig;
   vm.runInContext(`
     loadConfig = async () => {};
     refreshItems = async () => {};
@@ -78,7 +83,8 @@ function setup({ legacyFilters = false } = {}) {
   `, context);
   get("#fileTtl").value = "1800";
   return {
-    get, uploads,
+    get, uploads, context, refresh, loadConfig,
+    run: (code) => vm.runInContext(code, context),
     async choose(id, files) {
       const input = get(id);
       input.files = files;
@@ -88,6 +94,15 @@ function setup({ legacyFilters = false } = {}) {
     submit: () => get("#uploadForm").emit("submit"),
   };
 }
+
+test("retention label distinguishes an unlimited count from a positive limit", async () => {
+  const app = setup();
+  for (const [maxItems, label] of [[0, "不限制条数"], [-1, "不限制条数"], [200, "最多保留 200 条"]]) {
+    app.context.api = async () => ({ maxItems, defaultTtlSeconds: 1800, maxUploadBytes: 1024 });
+    await app.loadConfig();
+    assert.equal(app.get("#serverMeta").textContent, label + "，默认 30 分钟");
+  }
+});
 
 test("unrestricted picker replaces selection and accepts unknown and extensionless types", async () => {
   const app = setup();
@@ -214,4 +229,202 @@ test("previous HTML still uploads from its document input during a static update
   await app.uploads[0].finish();
   await pending;
   assert.equal(app.uploads.length, 1);
+});
+
+test("unconfirmed upload responses restore the selection, release controls and refresh", async () => {
+  const file = new File(["x"], "doc.txt");
+  const item = { id: "ok", kind: "file", size: 1, downloadUrl: "/download/ok" };
+  for (const [status, body, files] of [
+    [200, "<html>login</html>"], [200, "{}"], [502, "{"], [201, "null"], [201, "{}"],
+    [201, '{"items":[]}'], [201, JSON.stringify({ items: [{ ...item, id: "" }] })],
+    [201, JSON.stringify({ items: [{ ...item, size: 0 }] })],
+    [201, JSON.stringify({ items: [item, item] }), [file, file]],
+  ]) {
+    const app = setup();
+    let refreshes = 0;
+    app.context.refreshItems = async () => { refreshes++; };
+    await app.choose("#fileInput", files || [file]);
+    const pending = app.submit();
+    const upload = app.uploads[0];
+    if (body.startsWith("<")) upload.getResponseHeader = () => "text/html";
+    upload.status = status;
+    upload.responseText = body;
+    await upload.emit("load");
+    await pending;
+    assert.equal(app.uploads.length, 1);
+    assert.equal(refreshes, 1);
+    assert.deepEqual(app.selected(), files || [file]);
+    assert.match(app.get("#toast").textContent, /核对/);
+    assert.equal(app.get("#fileInput").disabled, false);
+    assert.equal(app.get("#uploadForm button[type='submit']").disabled, false);
+  }
+});
+
+test("temporary reservation and actual disk exhaustion have distinct feedback", async () => {
+  const app = setup();
+  const dialog = app.get("#diskAlertDialog");
+  let opened = 0;
+  dialog.showModal = () => { opened++; };
+  app.context.updateDiskWarning({ diskUsableBytes: 0, diskFreeBytes: 500, diskReservedBytes: 400, diskReserveBytes: 100 });
+  assert.equal(opened, 0);
+  assert.match(app.get("#diskWarning").textContent, /正在进行的上传/);
+  app.context.updateDiskWarning({ diskUsableBytes: 0, diskFreeBytes: 50, diskReserveBytes: 100 });
+  assert.equal(opened, 1);
+  await app.choose("#fileInput", [new File(["x"], "a.txt")]);
+  const pending = app.submit();
+  await app.uploads[0].finish(507, { error: "数据库空间不足" });
+  await pending;
+  assert.equal(opened, 2);
+  assert.equal(app.get("#diskAlertMessage").textContent, "数据库空间不足");
+  assert.equal(app.selected().length, 1);
+});
+
+test("text checks the entire UTF-8 draft against the configured byte limit", async () => {
+  const app = setup();
+  const field = app.get("#textInput");
+  const submit = () => app.get("#textForm").emit("submit");
+  const sent = [];
+  app.context.api = async (_, options) => {
+    const item = JSON.parse(options.body);
+    sent.push(item.content);
+    return { item };
+  };
+  app.run("state.config.maxTextBytes = 5");
+  field.value = "中AB!";
+  await submit();
+  assert.equal(field.value, "中AB!");
+  assert.match(app.get("#toast").textContent, /超过/);
+  assert.deepEqual(sent, []);
+  field.value = "中AB";
+  await submit();
+  assert.deepEqual(sent, ["中AB"]);
+  assert.equal(field.value, "");
+  app.run("state.config.maxTextBytes = 2097152");
+  field.value = "a".repeat(2097165) + "end";
+  await submit();
+  assert.equal(field.value.length, 2097168);
+  assert.ok(field.value.endsWith("end"));
+  assert.equal(sent.length, 1);
+});
+
+test("slow text send blocks duplicate submissions and preserves the next mobile draft", async () => {
+  const app = setup();
+  app.context.window.matchMedia = () => ({ matches: true });
+  app.context.setMobileView("text");
+  const field = app.get("#textInput");
+  const submit = () => app.get("#textForm").emit("submit");
+  const button = app.get("#textForm button[type='submit']");
+  let complete, requests = 0;
+  app.context.api = () => new Promise((resolve) => { requests++; complete = resolve; });
+  field.value = "first";
+  const pending = submit();
+  assert.equal(button.disabled, true);
+  await submit();
+  assert.equal(requests, 1);
+  field.value = "draft!";
+  await field.emit("input");
+  complete({ item: { content: "first" } });
+  await pending;
+  assert.equal(field.value, "draft!");
+  assert.equal(app.get("#textCount").textContent, "6 B");
+  assert.equal(app.get(".app-shell").dataset.mobileView, "text");
+  assert.equal(button.disabled, false);
+  app.context.api = async () => { throw new Error("offline"); };
+  await submit();
+  assert.equal(button.disabled, false);
+  assert.equal(field.value, "draft!");
+});
+
+test("copy fallback checks the result, removes temporary nodes and selects on failure", async () => {
+  for (const result of [true, false, "throw"]) {
+    const { context, get } = setup();
+    const source = new Element();
+    let removed = false, selected;
+    context.navigator = {};
+    context.document.body = { append() {} };
+    context.document.createElement = () => ({ select() {}, remove() { removed = true; } });
+    context.document.execCommand = () => {
+      if (result === "throw") throw new Error("unsupported");
+      return result;
+    };
+    context.window.getSelection = () => ({ selectAllChildren(node) { selected = node; } });
+    await context.copyText("sample", source);
+    assert.equal(removed, true);
+    assert.equal(selected, result === true ? undefined : source);
+    assert.equal(get("#toast").textContent === "已复制", result === true);
+  }
+});
+
+test("polling during uploads keeps new data, ignores late responses and renews URLs", async () => {
+  const app = setup();
+  const requests = [], renders = [];
+  const button = new Element();
+  button.dataset.filename = "original.txt";
+  app.get("#items").querySelectorAll = () => [{ dataset: { id: "a" }, querySelector: () => button }];
+  app.context.renderItems = (items) => renders.push(items);
+  app.context.api = (path) => new Promise((resolve, reject) => requests.push({ path, resolve, reject }));
+  app.context.setUploading(true);
+  const earlier = app.refresh({ background: true });
+  await app.refresh({ background: true });
+  const manual = app.refresh();
+  assert.equal(requests.length, 2);
+  requests[1].resolve({ version: "current", items: [{ id: "a" }] });
+  await manual;
+  requests[0].resolve({ version: "old", items: [{ id: "deleted" }] });
+  await earlier;
+  assert.deepEqual(renders, [[{ id: "a" }]]);
+  const check = app.refresh({ background: true });
+  assert.equal(requests[2].path, "/api/items?version=current");
+  requests[2].resolve({ unchanged: true, version: "current", downloads: [{ id: "a", downloadUrl: "/download/new" }] });
+  await check;
+  assert.equal(button.dataset.downloadUrl, "/download/new");
+  assert.equal(button.dataset.filename, "original.txt");
+  assert.equal(renders.length, 1);
+  const lateFailure = app.refresh();
+  const update = app.refresh();
+  requests[4].resolve({ version: "latest", items: [] });
+  await update;
+  requests[3].reject(new Error("old"));
+  await lateFailure;
+  assert.match(app.get("#syncState").textContent, /已同步/);
+});
+
+test("extension during upload updates immediately and unlocks even if refresh is pending", async () => {
+  const app = setup();
+  app.context.setUploading(true);
+  const button = new Element();
+  const card = { querySelector: app.get };
+  app.get("#items").querySelector = (selector) => selector.endsWith("button") ? button : card;
+  let release, requests = 0;
+  app.context.api = async () => { requests++; return { item: { expiresAt: 3456 } }; };
+  app.context.refreshItems = () => new Promise(resolve => { release = resolve; });
+  const pending = app.context.extendFile("a", 1800, button);
+  await app.context.extendFile("a", 1800, button);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests, 1);
+  assert.equal(app.get(".expiry-countdown").dataset.expiresAt, "3456");
+  assert.equal(button.disabled, false);
+  release();
+  await pending;
+  app.context.api = async () => { throw new Error("connection lost"); };
+  await app.context.extendFile("a", 1800, button);
+  assert.equal(button.disabled, false);
+});
+
+test("manual refresh does not wait for config and file completion leaves the mobile text view alone", async () => {
+  const app = setup();
+  app.context.window.matchMedia = () => ({ matches: true });
+  app.context.setMobileView("file");
+  app.context.loadConfig = () => new Promise(() => {});
+  let refreshes = 0;
+  app.context.refreshItems = async () => { refreshes++; };
+  await app.choose("#fileInput", [new File(["a"], "a.txt")]);
+  const pending = app.submit();
+  await app.get("#refreshBtn").emit("click");
+  assert.equal(refreshes, 1);
+  app.context.setMobileView("text");
+  await app.uploads[0].finish();
+  await pending;
+  assert.equal(refreshes, 2);
+  assert.equal(app.get(".app-shell").dataset.mobileView, "text");
 });
