@@ -412,3 +412,11 @@ Deployment target descriptions should stay generic. Do not include real IP addre
 - 文本可单独延期。粘贴的图片支持本地预览和移除，可与正文一次发送，提交后每条记录可独立管理。Text supports extensions. Pasted images can be reviewed, removed and submitted together with text, then managed individually.
 - 本地 54 项 Python 和 26 项 Node.js 测试通过。两个隔离浏览器会话验证图文收发、图片字节一致性及文本独立延期。All 80 local tests passed. Browser checks used simulated paste events across two sessions and verified original image bytes and independent text retention.
 - 仅同步源代码、测试和中英文文档。排除运行数据、凭据、部署配置、内网地址以及浏览器测试产物。Only source, tests and bilingual documentation are included. Runtime data, credentials, deployment settings, private addresses and browser artifacts are excluded.
+
+### 2026-12-22 11:22:25 CST 图文版本双仓发布 / Dual-Repository Release
+
+- [GitHub PR #2](https://github.com/bd4rex/tool_lan-clipboard/pull/2) 已合并，GitHub 和学校 Gitea 的 `main` 均已核对为 `ab13668dca50ddbcddd87059dbc2cd3fd60d2f97`。Both main branches matched the merge commit. The separate school handoff branch was preserved.
+- 本地与服务器隔离目录均通过 54 项 Python 和 26 项 Node.js 测试。All 80 tests passed locally and in the server staging directory.
+- 发布前确认中转列表和上传预留为空。备份原代码、配置和 SQLite 后更新并重启服务，13 个文件校验一致。HTTP、端口 `8765`、10 GiB 上传上限、200 条和默认 30 分钟均保持不变。After idle checks and a verified backup, the service was restarted. All 13 tracked files matched and runtime settings were preserved.
+- 内网两端浏览器会话通过模拟粘贴事件验证图文发送、图片预览、原图字节、Range `206` 和文本单独延期 1800 秒。已删除两条合成测试记录，SQLite 和健康检查正常。Two LAN browser sessions verified mixed submission, image preview, byte integrity, range downloads and independent text extension. Both probes were removed and the database and health checks passed.
+- 此条记录单独同步，不再重启服务。This log entry is synced separately without another restart.
