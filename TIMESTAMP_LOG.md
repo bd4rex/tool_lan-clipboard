@@ -405,3 +405,10 @@ Deployment target descriptions should stay generic. Do not include real IP addre
 - 确认列表为空且没有上传预留，备份原文件、配置和 SQLite 后重启服务。13 个发布文件与合并提交校验一致，HTTP、端口 `8765`、10 GiB 上传上限、200 条和默认 30 分钟保留设置未变。The service was backed up and restarted with no items or active reservations. All 13 tracked files matched the merge commit and runtime settings were preserved.
 - 在内网验证 1,048,577 字节的合成文件，长文件名保留 `.tar.gz`，下载 SHA-256 一致，Range 返回 `206`，延期增加 1800 秒，列表版本随变更刷新。已删除测试记录并确认链接失效，SQLite 检查通过。A synthetic LAN transfer passed filename, checksum, partial download, extension and conditional polling checks. Only the probe was deleted. Its URL then returned 404 and SQLite passed its integrity check.
 - 本条日志单独提交并同步，不需再次重启服务。This entry follows in a documentation-only commit without another restart.
+
+### 2026-12-22 11:18:24 CST 文本延期与图片粘贴 / Text Retention and Image Paste
+
+- 本地工作站以两端 `main` 的 `8f22a783bd47cbbb654f3a0716edb6a2bbf00eff` 为基线，在 `codex/text-retention-image-paste` 分支提交 `0cf5cd0fdb0a05a9dc530614939dfb1070243768`。The feature branch starts at the shared GitHub and school Gitea main revision.
+- 文本可单独延期。粘贴的图片支持本地预览和移除，可与正文一次发送，提交后每条记录可独立管理。Text supports extensions. Pasted images can be reviewed, removed and submitted together with text, then managed individually.
+- 本地 54 项 Python 和 26 项 Node.js 测试通过。两个隔离浏览器会话验证图文收发、图片字节一致性及文本独立延期。All 80 local tests passed. Browser checks used simulated paste events across two sessions and verified original image bytes and independent text retention.
+- 仅同步源代码、测试和中英文文档。排除运行数据、凭据、部署配置、内网地址以及浏览器测试产物。Only source, tests and bilingual documentation are included. Runtime data, credentials, deployment settings, private addresses and browser artifacts are excluded.
