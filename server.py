@@ -543,7 +543,19 @@ def expires_from_value(value: object, now: int) -> int | None:
             seconds = DEFAULT_TTL_SECONDS
     if seconds <= 0:
         return None
-    return now + min(seconds, 365 * 24 * 3600)
+    return now + min(seconds, MAX_RETENTION_SECONDS)
+
+
+def insert_text(conn: sqlite3.Connection, content: str, now: int, expires_at: int | None) -> str:
+    item_id = uuid.uuid4().hex
+    conn.execute(
+        """
+        INSERT INTO items (id, kind, text, size, created_at, expires_at)
+        VALUES (?, 'text', ?, ?, ?, ?)
+        """,
+        (item_id, content, len(content.encode("utf-8")), now, expires_at),
+    )
+    return item_id
 
 
 def item_to_dict(row: sqlite3.Row) -> dict[str, object]:
@@ -925,17 +937,10 @@ class ClipboardHandler(BaseHTTPRequestHandler):
         if size > MAX_TEXT_BYTES:
             return self.send_error_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "文本超过大小限制")
 
-        item_id = uuid.uuid4().hex
         with storage_transaction() as (conn, retired):
             cleanup_expired(conn, retired)
             now = int(time.time())
-            conn.execute(
-                """
-                INSERT INTO items (id, kind, text, size, created_at, expires_at)
-                VALUES (?, 'text', ?, ?, ?, ?)
-                """,
-                (item_id, content, size, now, expires_from_value(payload.get("expiresInSeconds"), now)),
-            )
+            item_id = insert_text(conn, content, now, expires_from_value(payload.get("expiresInSeconds"), now))
             trim_items(conn, retired)
             row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
         self.send_json({"item": item_to_dict(row)}, HTTPStatus.CREATED)
@@ -951,7 +956,7 @@ class ClipboardHandler(BaseHTTPRequestHandler):
             return self.send_error_json(HTTPStatus.LENGTH_REQUIRED, "缺少 Content-Length")
         if content_length <= 0:
             return self.send_error_json(HTTPStatus.BAD_REQUEST, "上传内容为空")
-        if content_length > MAX_UPLOAD_BYTES + MAX_UPLOAD_OVERHEAD_BYTES:
+        if content_length > MAX_UPLOAD_BYTES + MAX_UPLOAD_OVERHEAD_BYTES + 2 * MAX_TEXT_BYTES:
             return self.send_error_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "上传内容超过大小限制")
 
         boundary = parse_multipart_boundary(content_type)
@@ -969,6 +974,8 @@ class ClipboardHandler(BaseHTTPRequestHandler):
             finally:
                 release_in_flight_uploads(protected_names)
                 reservation.release()
+        except UnicodeDecodeError:
+            return self.send_error_json(HTTPStatus.BAD_REQUEST, "文本编码无效")
         except ValueError as exc:
             return self.send_error_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(exc))
         except MemoryError:
@@ -991,7 +998,8 @@ class ClipboardHandler(BaseHTTPRequestHandler):
         remaining = [content_length]
         boundary_line = b"--" + boundary
         closing_boundary_line = boundary_line + b"--"
-        fields: dict[str, str] = {}
+        text = ""
+        ttl = None
         files: list[dict[str, object]] = []
         memory_ids: list[str] = []
         use_memory = reservation.backend == "memory"
@@ -1061,18 +1069,28 @@ class ClipboardHandler(BaseHTTPRequestHandler):
                         boundary_line,
                         closing_boundary_line,
                         remaining,
-                        FIELD_MAX_BYTES,
+                        2 * MAX_TEXT_BYTES if name == "text" else FIELD_MAX_BYTES,
                     )
-                    if name:
-                        fields[name] = value_bytes.decode("utf-8", errors="replace")
+                    if name == "text":
+                        # FormData transmits textarea newlines as CRLF. Apply the UTF-8 limit after normalization.
+                        value_bytes = value_bytes.replace(b"\r\n", b"\n")
+                        if len(value_bytes) > MAX_TEXT_BYTES:
+                            raise ValueError("文本超过大小限制")
+                        text = value_bytes.decode("utf-8")
+                    elif name == "expiresInSeconds":
+                        ttl = value_bytes.decode("utf-8")
             if not files:
                 return []
+            include_text = bool(text.strip())
+            if MAX_ITEMS > 0 and len(files) + int(include_text) > MAX_ITEMS:
+                raise ValueError(f"文字与图片合计最多 {MAX_ITEMS} 条")
             created: list[dict[str, object]] = []
             retired: list[sqlite3.Row] = []
             with db() as conn:
                 begin_storage_transaction(conn)
                 cleanup_expired(conn, retired)
                 now = int(time.time())
+                expires_at = expires_from_value(ttl, now)
                 for file_info in files:
                     conn.execute(
                         """
@@ -1089,14 +1107,17 @@ class ClipboardHandler(BaseHTTPRequestHandler):
                             file_info["mime_type"],
                             file_info["size"],
                             now,
-                            expires_from_value(fields.get("expiresInSeconds"), now),
+                            expires_at,
                         ),
                     )
+                item_ids = [file_info["id"] for file_info in files]
+                if include_text:
+                    item_ids.append(insert_text(conn, text, now, expires_at))
                 trim_items(conn, retired)
-                for file_info in files:
-                    row = conn.execute("SELECT * FROM items WHERE id = ?", (file_info["id"],)).fetchone()
+                for item_id in item_ids:
+                    row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
                     if row is None:
-                        raise sqlite3.IntegrityError("未能完整保存本批文件")
+                        raise sqlite3.IntegrityError("未能完整保存本批内容")
                     created.append(item_to_dict(row))
             committed = True
             reclaim_storage(retired)
@@ -1137,8 +1158,10 @@ class ClipboardHandler(BaseHTTPRequestHandler):
             return
         try:
             payload = json.loads(body.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError()
             seconds = int(payload.get("seconds", 0))
-        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError, OverflowError):
             return self.send_error_json(HTTPStatus.BAD_REQUEST, "延长时间格式不正确")
         if seconds not in ALLOWED_EXTENSION_SECONDS:
             return self.send_error_json(HTTPStatus.BAD_REQUEST, "不支持这个延长时间")
@@ -1148,18 +1171,15 @@ class ClipboardHandler(BaseHTTPRequestHandler):
         with storage_transaction() as (conn, retired):
             cleanup_expired(conn, retired)
             now = int(time.time())
-            row = conn.execute(
-                "SELECT * FROM items WHERE id = ? AND kind = 'file'",
-                (item_id,),
-            ).fetchone()
-            if not row:
-                error = (HTTPStatus.NOT_FOUND, "文件不存在或已过期")
+            row = conn.execute("SELECT expires_at FROM items WHERE id = ?", (item_id,)).fetchone()
+            if not row or (row["expires_at"] is not None and row["expires_at"] <= now):
+                error = (HTTPStatus.NOT_FOUND, "内容不存在或已过期")
             elif row["expires_at"] is None:
-                error = (HTTPStatus.CONFLICT, "长期保留的文件无需延长")
+                error = (HTTPStatus.CONFLICT, "长期保留的内容无需延长")
             else:
                 new_expires_at = min(row["expires_at"] + seconds, now + MAX_RETENTION_SECONDS)
                 if new_expires_at <= row["expires_at"]:
-                    error = (HTTPStatus.CONFLICT, "文件已达到最长保留时间")
+                    error = (HTTPStatus.CONFLICT, "已达到最长保留时间")
                 else:
                     conn.execute("UPDATE items SET expires_at = ? WHERE id = ?", (new_expires_at, item_id))
                     updated = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()

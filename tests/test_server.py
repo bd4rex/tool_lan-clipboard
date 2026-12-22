@@ -32,21 +32,27 @@ class QuietHandler(server_module.ClipboardHandler):
         pass
 
 
-def multipart_body(contents, complete=True):
+def multipart_body(contents, complete=True, *, text=None, ttl=1800, mime_type="application/octet-stream"):
     boundary = "regression-boundary"
     chunks = []
     for index, content in enumerate(contents):
         chunks.append((
             f"--{boundary}\r\n"
             f'Content-Disposition: form-data; name="file"; filename="file-{index}.bin"\r\n'
-            "Content-Type: application/octet-stream\r\n\r\n"
+            f"Content-Type: {mime_type}\r\n\r\n"
         ).encode())
         chunks.extend((content, b"\r\n"))
+    if text is not None:
+        chunks.append((
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="text"\r\n\r\n'
+        ).encode())
+        chunks.extend((text, b"\r\n"))
     if complete:
         chunks.append((
             f"--{boundary}\r\n"
             'Content-Disposition: form-data; name="expiresInSeconds"\r\n\r\n'
-            f"1800\r\n--{boundary}--\r\n"
+            f"{ttl}\r\n--{boundary}--\r\n"
         ).encode())
     body = b"".join(chunks)
     return body, {
@@ -165,9 +171,14 @@ class ServerTestCase(unittest.TestCase):
         finally:
             connection.close()
 
-    def upload_files(self, contents):
-        body, headers = multipart_body(contents)
+    def upload_files(self, contents, **options):
+        body, headers = multipart_body(contents, **options)
         return self.request("POST", "/api/upload", body, headers)
+
+    def post_json(self, path, data):
+        return self.request("POST", path, json.dumps(data).encode(), {
+            "X-CSRF-Token": server_module.CSRF_TOKEN, "Content-Type": "application/json",
+        })
 
     def assert_no_upload_leftovers(self):
         self.assertEqual(list(server_module.UPLOAD_DIR.iterdir()), [])
@@ -518,6 +529,83 @@ server.main()
         self.assertEqual(data["items"], [])
         self.assertGreaterEqual(data["serverTime"], before)
         self.assertLessEqual(data["serverTime"], after)
+
+    def test_text_extension_updates_polling_without_changing_content(self):
+        content = "第一行\nsecond line"
+        status, _, data = self.post_json("/api/text", {"content": content, "expiresInSeconds": 1800})
+        self.assertEqual(status, 201)
+        text = json.loads(data)["item"]
+        expiry = text["expiresAt"]
+        path = f"/api/items/{text['id']}/extend"
+        self.assertEqual(self.request("POST", path, b'{"seconds":1800}')[0], 403)
+        self.assertEqual(self.post_json(path, {"seconds": 60})[0], 400)
+        self.assertEqual(self.post_json(path, [1800])[0], 400)
+        previous = json.loads(self.request("GET", "/api/items")[2])
+        for seconds in (1800, 7200, 28800, 86400):
+            status, _, data = self.post_json(path, {"seconds": seconds})
+            self.assertEqual(status, 200)
+            expiry += seconds
+            item = json.loads(data)["item"]
+            self.assertEqual(item, {**text, "expiresAt": expiry})
+            poll = json.loads(self.request("GET", "/api/items?version=" + previous["version"])[2])
+            self.assertEqual(poll["items"], [item])
+            previous = poll
+        self.assertEqual(self.request("GET", "/download/" + text["id"])[0], 404)
+
+    def test_permanent_expired_and_capped_text_cannot_be_extended(self):
+        app = server_module
+        now = int(time.time())
+        for ttl, expected in ((0, 409), (1, 404), (app.MAX_RETENTION_SECONDS, 409)):
+            with patch.object(app.time, "time", return_value=now):
+                _, _, body = self.post_json("/api/text", {"content": "TTL", "expiresInSeconds": ttl})
+            item_id = json.loads(body)["item"]["id"]
+            with patch.object(app.time, "time", return_value=now + int(ttl == 1)):
+                self.assertEqual(self.post_json(f"/api/items/{item_id}/extend", {"seconds": 1800})[0], expected)
+
+    def test_mixed_text_and_images_share_initial_expiry_then_extend_independently(self):
+        app = server_module
+        app.available_memory_bytes = lambda: 64 * 1024 ** 3
+        images = [b"\x89PNG\r\n\x1a\nfirst\r", b"\x89PNG\r\n\x1a\nsecond\n"]
+        text = ("中\n" * 18000) + "last"
+        for memory in (True, False):
+            app.MEMORY_STORE_ENABLED = memory
+            with patch.object(app, "MAX_TEXT_BYTES", len(text.encode())):
+                status, _, body = self.upload_files(
+                    images, text=text.replace("\n", "\r\n").encode(), ttl=7200, mime_type="image/png",
+                )
+            self.assertEqual(status, 201, body[:150])
+            items = json.loads(body)["items"]
+            self.assertEqual([item["kind"] for item in items], ["file", "file", "text"])
+            self.assertEqual(items[-1]["content"], text)
+            self.assertEqual(items[-1]["size"], len(text.encode()))
+            for image, item in zip(images, items):
+                self.assertEqual(item["mimeType"], "image/png")
+                self.assertEqual(item["storageBackend"], "memory" if memory else "disk")
+                self.assertEqual(item["expiresAt"], items[-1]["expiresAt"])
+                self.assertEqual(item["expiresAt"] - item["createdAt"], 7200)
+                status, headers, payload = self.request("GET", item["downloadUrl"])
+                self.assertEqual((status, headers["content-type"], payload), (200, "image/png", image))
+            self.assertEqual(self.post_json(f"/api/items/{items[-1]['id']}/extend", {"seconds": 1800})[0], 200)
+            with patch.object(app.time, "time", return_value=items[0]["expiresAt"]):
+                remaining = json.loads(self.request("GET", "/api/items")[2])["items"]
+                self.assertEqual([item["id"] for item in remaining], [items[-1]["id"]])
+                self.assertEqual(self.request("GET", items[0]["downloadUrl"])[0], 404)
+                self.assertEqual(self.post_json("/api/clear", {})[0], 200)
+            self.assert_no_upload_leftovers()
+
+    def test_invalid_or_over_limit_mixed_batch_is_fully_rolled_back(self):
+        app = server_module
+        app.available_memory_bytes = lambda: 64 * 1024 ** 3
+        for memory in (True, False):
+            app.MEMORY_STORE_ENABLED = memory
+            with patch.object(app, "MAX_TEXT_BYTES", 5):
+                self.assertEqual(self.upload_files([b"png"], text="中文".encode())[0], 413)
+                self.assertEqual(self.upload_files([b"png"], text=b"\xff")[0], 400)
+            with patch.object(app, "MAX_ITEMS", 1):
+                self.assertEqual(self.upload_files([b"png"], text=b"caption")[0], 413)
+            with patch.object(app, "insert_text", side_effect=sqlite3.OperationalError("busy")):
+                self.assertEqual(self.upload_files([b"png"], text=b"caption")[0], 500)
+            self.assert_no_upload_leftovers()
 
     def test_file_retention_can_be_extended(self):
         original_expiry = int(time.time()) + 600

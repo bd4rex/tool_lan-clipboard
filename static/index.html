@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>内网中转站</title>
-    <link rel="stylesheet" href="/static/styles.css?v=20261213-transfer">
+    <link rel="stylesheet" href="/static/styles.css?v=20261222-images">
   </head>
   <body>
     <main class="app-shell">
@@ -27,15 +27,15 @@
 
       <nav class="mobile-view-switch" aria-label="移动端内容视图">
         <button type="button" data-mobile-view="feed" aria-controls="feedSection" aria-pressed="true">最近内容</button>
-        <button type="button" data-mobile-view="text" aria-controls="textForm" aria-pressed="false">发文本</button>
+        <button type="button" data-mobile-view="text" aria-controls="textForm" aria-pressed="false">发图文</button>
         <button type="button" data-mobile-view="file" aria-controls="uploadForm" aria-pressed="false">发文件</button>
       </nav>
 
       <section class="composer-grid">
         <form id="textForm" class="panel">
           <div class="panel-head">
-            <h2>文本</h2>
-            <select id="textTtl" aria-label="文本保留时间">
+            <h2>文本和图片</h2>
+            <select id="textTtl" aria-label="图文保留时间">
               <option value="1800" selected>30 分钟</option>
               <option value="7200">2 小时</option>
               <option value="28800">8 小时</option>
@@ -43,7 +43,8 @@
               <option value="0">不自动删除</option>
             </select>
           </div>
-          <textarea id="textInput" rows="8" aria-label="文本内容" aria-describedby="textCount" placeholder="粘贴文本"></textarea>
+          <textarea id="textInput" rows="8" aria-label="文本内容" aria-describedby="textCount" placeholder="粘贴文本或图片"></textarea>
+          <div id="draftImages" class="draft-images" role="group" aria-label="待发送图片" hidden></div>
           <div class="form-row">
             <span id="textCount">0 B</span>
             <button type="submit">发送文本</button>
@@ -110,7 +111,14 @@
       </div>
     </dialog>
 
+    <dialog id="imageDialog" class="image-dialog" aria-labelledby="imageTitle">
+      <div class="panel-head">
+        <h2 id="imageTitle"></h2>
+        <button id="closeImage" class="dialog-close" type="button" aria-label="关闭图片预览" title="关闭">×</button>
+      </div>
+      <img id="fullImage" alt="">
+    </dialog>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
-    <script src="/static/app.js?v=20261213-transfer"></script>
+    <script src="/static/app.js?v=20261222-images"></script>
   </body>
 </html>

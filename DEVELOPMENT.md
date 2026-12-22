@@ -37,8 +37,8 @@ This tool was built to move temporary text and files between computers on the sa
 - `GET /api/config`: 前端配置、大小限制、默认保留时间、内存和硬盘容量状态 / frontend limits, defaults, memory state, and disk-capacity state.
 - `GET /api/items`: 当前内容列表和服务器时间，用于统一倒计时基准 / current item list and server time for a shared countdown clock.
 - `POST /api/text`: 新增文本 / create a text snippet.
-- `POST /api/upload`: 上传文件 / upload files.
-- `POST /api/items/<id>/extend`: 按固定增量延长文件保存时间 / extend file retention by an allowed increment.
+- `POST /api/upload` 上传文件，可在同一批次附带文本。Upload files with optional text in the same batch.
+- `POST /api/items/<id>/extend` 延长文本、图片或文件的保存时间。Extend text, image or file retention by an allowed increment.
 - `GET /download/<id>`: 下载文件 / download a file.
 - `DELETE /api/items/<id>`: 删除单条内容 / delete one item.
 - `POST /api/clear`: 清空全部内容 / clear all items.
@@ -112,6 +112,10 @@ Storage allocation failures, full-disk writes and SQLite capacity errors return 
 
 ## 大文件上传 / Large Uploads
 
+图文混发沿用 `POST /api/upload`。每张图片使用一个 `file` 部分，正文使用可选的 `text` 字段。服务端将表单中的 CRLF 恢复为 LF，再按 UTF-8 校验 `MAX_TEXT_MB`。正文和文件共享 `expiresInSeconds`，文件总大小仍受 `MAX_UPLOAD_MB` 限制。非空正文也占一条 `MAX_ITEMS` 配额。全部记录一起提交，`items` 按上传顺序返回文件，最后附带文本记录。纯文本仍使用 `POST /api/text`。
+
+Mixed submissions send each image as a `file` part and optional plain text as `text`. Form CRLF is normalized to LF before applying the UTF-8 text limit. The batch shares `expiresInSeconds`. The combined file payload stays within `MAX_UPLOAD_MB`, and a nonblank text entry counts toward `MAX_ITEMS`. All entries commit together. The response lists files in submission order followed by the optional text entry. Text-only submissions still use `POST /api/text`.
+
 `POST /api/upload` 使用自定义 multipart 读取流程：
 
 `POST /api/upload` uses a custom multipart reader:
@@ -141,8 +145,8 @@ Storage allocation failures, full-disk writes and SQLite capacity errors return 
 - 启用访问码时，列表返回短时文件令牌；访问码不会进入下载 URL。When an access code is enabled, item listings return short-lived file tokens and the access code is not placed in download URLs.
 - 页面会根据 `/api/config.defaultTtlSeconds` 选中真实默认保留时间；自定义值会动态加入下拉框。The UI selects the real default retention from `/api/config.defaultTtlSeconds`, adding a custom option when needed.
 - 文件卡片会显示存储后端：`内存` 或 `硬盘`。File cards show `内存` or `硬盘` for the storage backend.
-- 有到期时间的文件卡片优先以 `/api/items.serverTime` 为时间基准，并兼容使用 HTTP `Date` 响应头校准，每秒更新自动删除倒计时；不自动删除时显示长期保留，归零后显示等待清理。File cards prefer `/api/items.serverTime` as their clock source, fall back to the HTTP `Date` response header for calibration, and update the auto-deletion countdown every second; permanent files show long-term retention, and expired files show pending cleanup.
-- 有到期时间的文件可以在卡片中选择固定增量并延长；增量累加到原到期时间，最长保留一年。Expiring files can be extended from their cards using fixed increments; the increment is added to the existing expiry, with a one-year maximum retention horizon.
+- 文本、图片和文件共用倒计时和延期控件。按 `/api/items.serverTime` 校时，每秒更新剩余时间。Text, image and file entries share countdowns and extension controls. The list uses server time and updates once per second.
+- 延期从原到期时间累加，最晚到当前时间后 365 天。长期保留内容没有延期操作。Extensions add to the current expiry, capped at 365 days from now. Permanent entries omit these controls.
 - 最近内容仅在数据实际变化时重建；普通的 3 秒同步会保留延长时长的选择和控件焦点，同时更新短时下载地址。Recent content is rebuilt only when item data changes; ordinary three-second syncs preserve extension selections and focus while refreshing short-lived download targets.
 - `/api/config` 每 10 秒后台刷新磁盘状态，但不会重置文本或文件表单中用户当前选择的保留时间。`/api/config` refreshes disk status every ten seconds without resetting the user's current text or file retention selections.
 - 写请求遇到服务重启产生的旧 CSRF 令牌时，会刷新配置并自动重试一次；上传请求使用相同的一次性恢复逻辑。When a write request encounters a stale CSRF token after a server restart, the UI refreshes configuration and retries once; uploads use the same one-time recovery behavior.

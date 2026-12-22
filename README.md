@@ -6,12 +6,12 @@ LAN Clipboard is a lightweight local-network web tool for moving short text and 
 
 ## 功能 / Features
 
-- 文本临时中转：粘贴、发布、复制。
+- 文字和截图可以单独发送，也可以一起粘贴到图文区，预览后发送。
 - 文件临时中转：上传、列表、下载、删除。
 - 通用“选择文件”入口，不限制格式，支持多选和拖放，兼容内网 HTTP。
-- 文件卡片实时显示自动删除倒计时，并区分长期保留和等待清理状态。
-- 可按 `30 分钟`、`2 小时`、`8 小时` 或 `24 小时` 延长文件保存时间。
-- 移动端使用“最近内容 / 发文本 / 发文件”视图切换，默认优先展示最近内容。
+- 文本、图片和文件均显示剩余时间，并区分长期保留和等待清理状态。
+- 可从原到期时间追加 `30 分钟`、`2 小时`、`8 小时` 或 `24 小时`。
+- 移动端使用“最近内容 / 发图文 / 发文件”视图切换，默认优先展示最近内容。
 - 默认保留 30 分钟，并保留 `2 小时`、`8 小时`、`24 小时`、`不自动删除` 选项。
 - 支持大文件上传，上传上限可配置。
 - 设置条数上限时，超出 `MAX_ITEMS` 的上传会整批拒绝并清理临时文件，已有内容不受影响。
@@ -26,12 +26,12 @@ LAN Clipboard is a lightweight local-network web tool for moving short text and 
 - 可选访问码，适合小范围可信内网使用。
 - 无第三方 Python 依赖。
 
-- Share text snippets across computers on the same network.
+- Paste text and screenshots into the same composer, preview the images and send them together or separately.
 - Upload, list, download, and delete temporary files.
 - One unrestricted file picker supports multiple files and drag-and-drop over LAN HTTP.
-- File cards show a live auto-deletion countdown, including permanent-retention and pending-cleanup states.
-- File retention can be extended by 30 minutes, 2 hours, 8 hours, or 24 hours.
-- Mobile view switching for recent content, text sending, and file uploads, with recent content shown first.
+- Text, images and files show a live countdown, with separate states for permanent retention and pending cleanup.
+- Add 30 minutes, 2 hours, 8 hours or 24 hours to the current expiry.
+- Mobile views cover recent content, text and images, and file uploads. Recent content opens first.
 - Default retention is 30 minutes, with options for 2 hours, 8 hours, 24 hours, or no automatic deletion.
 - Configurable large-file upload support.
 - When a count limit is set, batches exceeding `MAX_ITEMS` are rejected and cleaned up without evicting existing items.
@@ -61,6 +61,16 @@ Open the page from another device on the same LAN:
 ```text
 http://SERVER_LAN_IP:8765
 ```
+
+## 粘贴图片 / Image Paste
+
+在图文区粘贴剪贴板中的图片，可连续添加、查看或移除。点击发送前，图片仅保存在本页。文字和每张图片分别占一条记录，初始保留时间相同，之后可独立延期或删除。接收端可查看大图、下载图片或复制文字。
+
+Paste one or more clipboard images into the composer. Review or remove them locally before sending. Text and each image become separate entries with the same initial expiry. Each entry can be extended or deleted independently. Recipients can enlarge or download images and copy the text.
+
+保留内网 HTTP。粘贴依赖浏览器在粘贴事件中提供实际图片数据，支持 PNG、JPEG、GIF、WebP、AVIF 和 BMP。若手机键盘或浏览器只提供链接，请用原来的文件入口。超过 12 MiB 的图片点击后才加载预览。
+
+LAN HTTP remains supported. Pasting requires actual image data from the browser paste event. PNG, JPEG, GIF, WebP, AVIF and BMP are supported. Use file selection if the device supplies only a link. Images over 12 MiB load on demand.
 
 ## 手机文件选择 / Mobile File Selection
 

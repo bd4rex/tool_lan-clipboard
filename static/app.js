@@ -3,6 +3,7 @@ const state = {
   config: null,
   sendingText: false,
   draftRevision: 0,
+  pastedImages: [],
   extending: new Set(),
   uploading: false,
   selectedFiles: [],
@@ -15,6 +16,11 @@ const state = {
 };
 
 const CONFIG_REFRESH_INTERVAL_MS = 10000;
+const IMAGE_TYPES = new Map([
+  ["image/png", "png"], ["image/jpeg", "jpg"], ["image/gif", "gif"],
+  ["image/webp", "webp"], ["image/avif", "avif"], ["image/bmp", "bmp"],
+]);
+const AUTO_PREVIEW_BYTES = 12 * 1024 * 1024;
 
 const $ = (selector) => document.querySelector(selector);
 const appShell = $(".app-shell");
@@ -24,6 +30,9 @@ const textCount = $("#textCount");
 const textForm = $("#textForm");
 const textButton = $("#textForm button[type='submit']");
 const textTtl = $("#textTtl");
+const draftImages = $("#draftImages");
+const imageDialog = $("#imageDialog");
+const fullImage = $("#fullImage");
 const uploadForm = $("#uploadForm");
 const fileInput = $("#fileInput");
 // Optional controls keep older HTML functional during a static update.
@@ -156,7 +165,7 @@ function updateCountdowns() {
     if (!expiresAt) {
       countdown.textContent = "长期保留";
       countdown.classList.remove("is-expired");
-      countdown.setAttribute("aria-label", "文件不自动删除");
+      countdown.setAttribute("aria-label", "不自动删除");
       return;
     }
 
@@ -166,7 +175,7 @@ function updateCountdowns() {
     countdown.classList.toggle("is-expired", remaining <= 0);
     countdown.setAttribute(
       "aria-label",
-      remaining > 0 ? `距离文件自动删除还有 ${formatted.replace("剩余 ", "")}` : "文件正在等待自动清理",
+      remaining > 0 ? `距离自动删除还有 ${formatted.replace("剩余 ", "")}` : "正在等待自动清理",
     );
   });
 }
@@ -303,11 +312,14 @@ function sendUploadFormData(path, form, onProgress) {
       }
       if (xhr.status >= 200 && xhr.status < 300) {
         const files = form.getAll("file");
+        const text = form.get("text");
         const items = payload?.items;
-        if (xhr.status !== 201 || !Array.isArray(items) || items.length !== files.length ||
-            !items.every((item, index) => item?.kind === "file" && typeof item.id === "string" &&
-              item.id.trim() && item.size === files[index].size && item.downloadUrl) ||
-            new Set(items.map((item) => item.id)).size !== files.length) {
+        if (xhr.status !== 201 || !Array.isArray(items) || items.length !== files.length + (text ? 1 : 0) ||
+            !items.every((item) => typeof item?.id === "string" && item.id.trim()) ||
+            !files.every((file, index) => items[index].kind === "file" &&
+              items[index].size === file.size && items[index].downloadUrl) ||
+            (text && (items[files.length].kind !== "text" || items[files.length].content !== text)) ||
+            new Set(items.map((item) => item.id)).size !== items.length) {
           reject(new Error("上传结果无法确认，请先核对最近内容"));
           return;
         }
@@ -387,7 +399,93 @@ async function refreshItems({ background = false } = {}) {
   }
 }
 
+function isPreviewable(type) {
+  return IMAGE_TYPES.has(type);
+}
+
+function imageButton(name, currentUrl, size, itemId = "") {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "image-preview";
+  button.title = "查看大图";
+  button.setAttribute("aria-label", `查看图片 ${name}`);
+  if (size <= AUTO_PREVIEW_BYTES) {
+    const thumbnail = document.createElement("img");
+    thumbnail.alt = name;
+    thumbnail.loading = "lazy";
+    thumbnail.decoding = "async";
+    thumbnail.addEventListener("error", () => { button.textContent = "查看图片"; });
+    thumbnail.src = currentUrl();
+    button.append(thumbnail);
+  } else {
+    button.textContent = "查看图片";
+  }
+  button.addEventListener("click", () => {
+    $("#imageTitle").textContent = name;
+    imageDialog.dataset.itemId = itemId;
+    fullImage.alt = name;
+    // Use the latest signed URL if the list refreshed while this card was open.
+    fullImage.src = currentUrl();
+    imageDialog.showModal();
+  });
+  return button;
+}
+
+$("#closeImage")?.addEventListener("click", () => imageDialog.close());
+imageDialog?.addEventListener("close", () => {
+  if (imageDialog.open) return;
+  delete imageDialog.dataset.itemId;
+  fullImage.removeAttribute("src");
+});
+fullImage?.addEventListener("error", () => {
+  if (imageDialog.open) {
+    imageDialog.close();
+    showToast("图片无法预览，请刷新后重试或下载原文件");
+  }
+});
+
+function retentionControls(item, selectedValue) {
+  const details = document.createElement("div");
+  details.className = "item-details";
+  const size = document.createElement("span");
+  size.className = "item-size";
+  size.textContent = bytes(item.size || 0);
+  const countdown = document.createElement("span");
+  countdown.className = "expiry-countdown";
+  countdown.dataset.expiresAt = String(item.expiresAt || 0);
+  countdown.title = "自动删除倒计时";
+  details.append(size, countdown);
+  if (!item.expiresAt) return details;
+
+  const extension = document.createElement("div");
+  extension.className = "expiry-extension";
+  const select = document.createElement("select");
+  select.setAttribute("aria-label", `延长${item.filename || "文本"}的保存时间`);
+  for (const [seconds, label] of [
+    [1800, "+30 分钟"],
+    [7200, "+2 小时"],
+    [28800, "+8 小时"],
+    [86400, "+24 小时"],
+  ]) {
+    const option = document.createElement("option");
+    option.value = String(seconds);
+    option.textContent = label;
+    option.selected = selectedValue === option.value;
+    select.append(option);
+  }
+  const button = document.createElement("button");
+  button.type = "button";
+  button.disabled = state.extending.has(item.id);
+  button.textContent = "延长";
+  button.addEventListener("click", () => extendItem(item.id, Number(select.value), button));
+  extension.append(select, button);
+  details.append(extension);
+  return details;
+}
+
 function renderItems(items) {
+  const previewId = imageDialog?.dataset.itemId;
+  if (previewId && !items.some((item) => item.id === previewId)) imageDialog.close();
   const selectedExtensions = new Map();
   let focusedExtensionId = null;
   itemsEl.querySelectorAll(".item[data-id]").forEach((card) => {
@@ -406,6 +504,7 @@ function renderItems(items) {
   }
 
   for (const item of items) {
+    const image = item.kind === "file" && isPreviewable(item.mimeType);
     const card = document.createElement("article");
     card.className = "item";
     card.dataset.id = item.id;
@@ -417,7 +516,7 @@ function renderItems(items) {
     meta.className = "item-meta";
     const badge = document.createElement("span");
     badge.className = `badge ${item.kind === "file" ? "file" : ""}`;
-    badge.textContent = item.kind === "file" ? "文件" : "文本";
+    badge.textContent = image ? "图片" : item.kind === "file" ? "文件" : "文本";
     const created = document.createElement("span");
     created.textContent = `发布 ${formatTime(item.createdAt)}`;
     const expires = document.createElement("span");
@@ -464,56 +563,22 @@ function renderItems(items) {
     head.append(meta, actions);
     card.append(head);
 
+    const details = retentionControls(item, selectedExtensions.get(item.id));
     if (item.kind === "text") {
       const body = document.createElement("pre");
       body.className = "text-body";
       body.textContent = item.content || "";
-      card.append(body);
+      card.append(body, details);
     } else {
       const body = document.createElement("div");
       body.className = "file-body";
       const name = document.createElement("div");
       name.className = "file-name";
       name.textContent = item.filename || "download";
-      const details = document.createElement("div");
-      details.className = "file-details";
-      const size = document.createElement("div");
-      size.className = "file-size";
-      size.textContent = bytes(item.size || 0);
-      const countdown = document.createElement("span");
-      countdown.className = "expiry-countdown";
-      countdown.dataset.expiresAt = String(item.expiresAt || 0);
-      countdown.title = "自动删除倒计时";
-      details.append(size, countdown);
-      if (item.expiresAt) {
-        const extension = document.createElement("div");
-        extension.className = "expiry-extension";
-        const extensionSelect = document.createElement("select");
-        extensionSelect.setAttribute("aria-label", `延长 ${item.filename || "文件"} 的保存时间`);
-        for (const [seconds, label] of [
-          [1800, "+30 分钟"],
-          [7200, "+2 小时"],
-          [28800, "+8 小时"],
-          [86400, "+24 小时"],
-        ]) {
-          const option = document.createElement("option");
-          option.value = String(seconds);
-          option.textContent = label;
-          extensionSelect.append(option);
-        }
-        const selectedValue = selectedExtensions.get(item.id);
-        if (selectedValue && [...extensionSelect.options].some((option) => option.value === selectedValue)) {
-          extensionSelect.value = selectedValue;
-        }
-        const extendButton = document.createElement("button");
-        extendButton.type = "button";
-        extendButton.disabled = state.extending.has(item.id);
-        extendButton.textContent = "延长";
-        extendButton.addEventListener("click", () => {
-          extendFile(item.id, Number(extensionSelect.value), extendButton);
-        });
-        extension.append(extensionSelect, extendButton);
-        details.append(extension);
+      if (image) {
+        const download = actions.querySelector(".download-btn");
+        const preview = imageButton(item.filename, () => download.dataset.downloadUrl, item.size, item.id);
+        body.append(preview);
       }
       body.append(name, details);
       card.append(body);
@@ -573,7 +638,7 @@ async function deleteItem(id) {
   }
 }
 
-async function extendFile(id, seconds, button) {
+async function extendItem(id, seconds, button) {
   if (state.extending.has(id)) return;
   state.extending.add(id);
   button.disabled = true;
@@ -603,18 +668,91 @@ async function extendFile(id, seconds, button) {
   await refreshItems();
 }
 
+function updateDraft() {
+  const images = state.pastedImages;
+  const textSize = new TextEncoder().encode(textInput.value).length;
+  const size = images.reduce((total, image) => total + image.file.size, textSize);
+  if (draftImages) draftImages.hidden = !images.length;
+  textCount.textContent = images.length ? `${images.length} 张图片 · ${bytes(size)}` : bytes(textSize);
+  textButton.textContent = images.length ? (textInput.value.trim() ? "发送图文" : "发送图片") : "发送文本";
+}
+
+function removeDraftImage(image) {
+  const index = state.pastedImages.indexOf(image);
+  if (index < 0) return;
+  state.pastedImages.splice(index, 1);
+  if (imageDialog.open && fullImage.src === image.url) imageDialog.close();
+  URL.revokeObjectURL(image.url);
+  image.node.remove();
+}
+
+function addDraftImage(file) {
+  const url = URL.createObjectURL(file);
+  const node = document.createElement("div");
+  node.className = "draft-image";
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.className = "remove-image";
+  remove.title = "移除图片";
+  remove.setAttribute("aria-label", `移除图片 ${file.name}`);
+  remove.textContent = "×";
+  const image = { file, url, node, remove };
+  remove.addEventListener("click", () => {
+    removeDraftImage(image);
+    updateDraft();
+    textInput.focus();
+  });
+  node.append(imageButton(file.name, () => url, file.size), remove);
+  draftImages.append(node);
+  state.pastedImages.push(image);
+}
+
+function handleImagePaste(event) {
+  const clipboard = event.clipboardData;
+  if (!clipboard || !draftImages || event.defaultPrevented || document.querySelector("dialog[open]")) return;
+  if (event.target !== textInput && event.target?.closest?.("input, textarea, [contenteditable]")) return;
+  let files = Array.from(clipboard.files || []);
+  if (!files.length) {
+    files = Array.from(clipboard.items || [])
+      .filter((item) => item.kind === "file")
+      .map((item) => item.getAsFile()).filter(Boolean);
+  }
+  const images = files.filter((file) => isPreviewable(file.type));
+  if (!images.length) return;
+  event.preventDefault();
+  const pending = state.pastedImages.filter((image) => !image.remove.disabled);
+  const batch = [...pending.map((image) => image.file), ...images];
+  const error = uploadLimitError(batch);
+  if (error) {
+    showToast(error);
+    return;
+  }
+  if (window.matchMedia("(max-width: 820px)").matches) setMobileView("text");
+  const text = clipboard.getData?.("text/plain");
+  if (text && event.target === textInput) {
+    textInput.setRangeText(text, textInput.selectionStart, textInput.selectionEnd, "end");
+    state.draftRevision++;
+  }
+  for (const file of images) addDraftImage(file);
+  updateDraft();
+  textInput.focus();
+}
+
+document.addEventListener("paste", handleImagePaste);
 textInput.addEventListener("input", () => {
   state.draftRevision++;
-  textCount.textContent = bytes(new TextEncoder().encode(textInput.value).length);
+  updateDraft();
 });
 
 textForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (state.sendingText) return;
-  const content = textInput.value;
+  const draft = textInput.value;
+  const content = draft.trim() ? draft : "";
   const revision = state.draftRevision;
-  if (!content.trim()) {
-    showToast("文本不能为空");
+  const images = [...state.pastedImages];
+  if (!content && !images.length) {
+    showToast("请添加文本或图片");
     return;
   }
   const limit = state.config?.maxTextBytes;
@@ -622,19 +760,41 @@ textForm.addEventListener("submit", async (event) => {
     showToast(`文本超过 ${bytes(limit)} 上限，内容已保留`);
     return;
   }
+  const files = images.map((image) => image.file);
+  const error = uploadLimitError(files, Boolean(content));
+  if (error) {
+    showToast(error);
+    return;
+  }
+  const expiresInSeconds = ttlFrom("#textTtl");
   state.sendingText = true;
   textButton.disabled = true;
+  textTtl.disabled = true;
+  images.forEach((image) => { image.remove.disabled = true; });
   try {
-    const response = await api("/api/text", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ content, expiresInSeconds: ttlFrom("#textTtl") }),
-    });
-    if (response?.item?.content !== content) throw new Error("发送结果无法确认，请先核对最近内容");
-    if (revision === state.draftRevision && textInput.value === content) {
+    if (images.length) {
+      const form = new FormData();
+      files.forEach((file, index) => {
+        const name = file.name || `image-${index + 1}.${IMAGE_TYPES.get(file.type)}`;
+        form.append("file", file, name);
+      });
+      if (content) form.append("text", content);
+      form.append("expiresInSeconds", expiresInSeconds);
+      await uploadFormData("/api/upload", form, (loaded, total) => {
+        textCount.textContent = `发送中 ${Math.round(loaded / total * 100)}%`;
+      });
+      images.forEach(removeDraftImage);
+    } else {
+      const response = await api("/api/text", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content, expiresInSeconds }),
+      });
+      if (response?.item?.content !== content) throw new Error("发送结果无法确认，请先核对最近内容");
+    }
+    if (revision === state.draftRevision && textInput.value === draft) {
       textInput.value = "";
-      textCount.textContent = "0 B";
-      if (appShell?.dataset.mobileView === "text") showRecentContentOnMobile();
+      if (!state.pastedImages.length && appShell?.dataset.mobileView === "text") showRecentContentOnMobile();
     }
     showToast("已发送");
   } catch (error) {
@@ -642,6 +802,10 @@ textForm.addEventListener("submit", async (event) => {
   } finally {
     state.sendingText = false;
     textButton.disabled = false;
+    textTtl.disabled = false;
+    images.forEach((image) => { image.remove.disabled = false; });
+    updateDraft();
+    if (images.length) loadConfig().catch(() => {});
     await refreshItems();
   }
 });
@@ -703,6 +867,18 @@ dropZone.addEventListener("drop", (event) => {
   selectFiles(event.dataTransfer.files);
 });
 
+function uploadLimitError(files, includeText = false) {
+  const config = state.config;
+  if (files.some((file) => !file.size)) return "不能上传空文件";
+  if (!config) return "";
+  if (config.maxItems > 0 && files.length + Number(includeText) > config.maxItems) {
+    return `单次最多发送 ${config.maxItems} 条内容`;
+  }
+  if (files.some((file) => file.size > config.maxUploadBytes)) return "有文件超过大小限制";
+  const totalSize = files.reduce((sum, file) => sum + file.size, 0);
+  return totalSize > config.maxUploadBytes ? "单次上传总大小超过限制" : "";
+}
+
 uploadForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (state.uploading) return;
@@ -711,13 +887,9 @@ uploadForm.addEventListener("submit", async (event) => {
     showToast("请选择文件");
     return;
   }
-  if (state.config && files.some((file) => file.size > state.config.maxUploadBytes)) {
-    showToast("有文件超过大小限制");
-    return;
-  }
-  const totalSize = files.reduce((sum, file) => sum + file.size, 0);
-  if (state.config && totalSize > state.config.maxUploadBytes) {
-    showToast("单次上传总大小超过限制");
+  const error = uploadLimitError(files);
+  if (error) {
+    showToast(error);
     return;
   }
   const form = new FormData();
