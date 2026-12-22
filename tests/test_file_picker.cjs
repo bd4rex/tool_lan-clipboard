@@ -22,6 +22,10 @@ class Element {
     if (value === "") this.files = [];
   }
   get value() { return this._value || ""; }
+  append(...elements) { this.children = [...(this.children || []), ...elements]; }
+  remove() { this.removed = true; }
+  focus() { this.focused = true; }
+  setRangeText(text, start, end) { this.value = this.value.slice(0, start) + text + this.value.slice(end); }
   click() { this.clickCount = (this.clickCount || 0) + 1; }
   setAttribute(name, value) { this.attributes[name] = value; }
   addEventListener(name, callback) {
@@ -62,9 +66,16 @@ function setup({ legacyFilters = false } = {}) {
       await this.emit("load");
     }
   }
+  const revoked = [];
+  let nextUrl = 0;
   const context = vm.createContext({
     CSS: { escape: (value) => value },
-    document: { querySelector: get, querySelectorAll: () => [] },
+    document: Object.assign(new Element(), {
+      querySelector: selector => selector === "dialog[open]" ? null : get(selector),
+      querySelectorAll: () => [],
+      createElement: () => new Element(),
+    }),
+    URL: { createObjectURL: () => "blob:" + ++nextUrl, revokeObjectURL: url => revoked.push(url) },
     localStorage: { getItem: () => "", setItem() {} },
     window: { matchMedia: () => ({ matches: false }) },
     Headers, FormData, TextEncoder,
@@ -82,8 +93,9 @@ function setup({ legacyFilters = false } = {}) {
     state.config = { maxUploadBytes: 1024, csrfToken: "test-csrf" };
   `, context);
   get("#fileTtl").value = "1800";
+  get("#textTtl").value = "1800";
   return {
-    get, uploads, context, refresh, loadConfig,
+    get, uploads, context, refresh, loadConfig, revoked,
     run: (code) => vm.runInContext(code, context),
     async choose(id, files) {
       const input = get(id);
@@ -94,6 +106,171 @@ function setup({ legacyFilters = false } = {}) {
     submit: () => get("#uploadForm").emit("submit"),
   };
 }
+
+function picture(name = "screen.png", type = "image/png", data = "pixels") {
+  return new File([data], name, { type });
+}
+
+async function paste(app, clipboardData, target = app.get("#textInput")) {
+  let intercepted = false;
+  await app.context.document.emit("paste", {
+    target, clipboardData, preventDefault() { intercepted = true; },
+  });
+  return intercepted;
+}
+
+test("text and files share expiry controls and omit extensions for permanent items", () => {
+  const app = setup();
+  for (const kind of ["text", "file"]) {
+    const item = { id: "one", kind, filename: kind === "file" ? "file.png" : undefined, size: 12 };
+    const permanent = app.context.retentionControls(item);
+    assert.equal(permanent.children.length, 2);
+    assert.equal(permanent.children[1].dataset.expiresAt, "0");
+    const limited = app.context.retentionControls({ ...item, expiresAt: 12345 }, "7200");
+    assert.equal(limited.children[1].dataset.expiresAt, "12345");
+    const [select, button] = limited.children[2].children;
+    assert.deepEqual(select.children.map(o => o.value), ["1800", "7200", "28800", "86400"]);
+    assert.equal(select.children[1].selected, true);
+    assert.ok(select.attributes["aria-label"].includes(item.filename || "文本"));
+    assert.equal(button.textContent, "延长");
+  }
+});
+
+test("image viewer uses the refreshed download URL and closes when the entry disappears", async () => {
+  const app = setup();
+  const dialog = app.get("#imageDialog");
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; };
+  const items = app.get("#items");
+  items.querySelectorAll = () => [];
+  items.replaceChildren = () => { items.children = []; };
+  let url = "/download/a?old";
+  const preview = app.context.imageButton("big.png", () => url, 13 * 1024 * 1024, "a");
+  assert.equal(preview.children, undefined);
+  url = "/download/a?new";
+  await preview.emit("click");
+  assert.equal(app.get("#fullImage").src, url);
+  assert.equal(dialog.open, true);
+  app.context.renderItems([]);
+  assert.equal(dialog.open, false);
+  await app.context.imageButton("draft.png", () => "blob:draft", 123).emit("click");
+  app.context.renderItems([]);
+  assert.equal(dialog.open, true);
+});
+
+test("paste leaves plain text, password fields and non-image files to the browser", async () => {
+  const app = setup();
+  const file = picture();
+  assert.equal(await paste(app, { getData: () => "plain text" }), false);
+  assert.equal(await paste(app, { files: [file] }, { closest: () => app.get("#accessCode") }), false);
+  assert.equal(await paste(app, { files: [picture("test.svg", "image/svg+xml")] }), false);
+  assert.equal(await paste(app, { items: [{ kind: "file", getAsFile: () => null }] }), false);
+  assert.equal(app.run("state.pastedImages.length"), 0);
+  assert.equal(app.uploads.length, 0);
+});
+
+test("paste previews repeated images once each and removing a preview revokes only its own URL", async () => {
+  const app = setup();
+  const file = picture();
+  app.context.window.matchMedia = () => ({ matches: true });
+  const items = [{ kind: "file", getAsFile: () => file }];
+  assert.equal(await paste(app, { files: [file], items }), true);
+  assert.equal(app.get(".app-shell").dataset.mobileView, "text");
+  assert.equal(app.run("state.pastedImages.length"), 1);
+  await paste(app, { items });
+  assert.equal(app.run("state.pastedImages.length"), 2);
+  assert.equal(app.get("#draftImages").hidden, false);
+  assert.equal(app.uploads.length, 0);
+  const first = app.run("state.pastedImages[0]");
+  await first.remove.emit("click");
+  assert.equal(first.node.removed, true);
+  assert.deepEqual(app.revoked, ["blob:1"]);
+  await app.run("state.pastedImages[0]").remove.emit("click");
+  assert.equal(app.get("#draftImages").hidden, true);
+  assert.deepEqual(app.revoked, ["blob:1", "blob:2"]);
+  assert.equal(app.get("#textForm button[type='submit']").textContent, "发送文本");
+});
+
+test("image send uses the composer TTL and keeps the file picker and next draft separate", async () => {
+  const app = setup();
+  const other = new File(["abc"], "doc.zip");
+  await app.choose("#fileInput", [other]);
+  app.get("#textTtl").value = "28800";
+  await paste(app, { files: [picture("", "image/png"), picture("other.jpg", "image/jpeg")] });
+  const button = app.get("#textForm button[type='submit']");
+  assert.equal(button.textContent, "发送图片");
+  const form = app.get("#textForm");
+  const done = form.emit("submit");
+  const upload = app.uploads[0];
+  assert.equal(upload.path, "/api/upload");
+  assert.equal(upload.form.get("expiresInSeconds"), "28800");
+  assert.equal(upload.form.get("text"), null);
+  assert.deepEqual(upload.form.getAll("file").map(f => f.name), ["image-1.png", "other.jpg"]);
+  assert.equal(upload.form.get("file").type, "image/png");
+  assert.equal(await upload.form.get("file").text(), "pixels");
+  assert.equal(upload.headers["X-CSRF-Token"], "test-csrf");
+  assert.equal(app.run("state.pastedImages[0].remove.disabled"), true);
+  await form.emit("submit");
+  assert.equal(app.uploads.length, 1);
+  await paste(app, { files: [picture("next.png")] });
+  const field = app.get("#textInput");
+  field.value = "next draft";
+  await field.emit("input");
+  await upload.finish();
+  await done;
+  assert.equal(app.run("state.pastedImages.length"), 1);
+  assert.equal(app.run("state.pastedImages[0].file.name"), "next.png");
+  assert.deepEqual(app.revoked, ["blob:1", "blob:2"]);
+  assert.equal(field.value, "next draft");
+  assert.equal(button.disabled, false);
+  assert.deepEqual(app.selected(), [other]);
+});
+
+test("mixed paste inserts plain text at the caret and keeps all draft data until a verified reply", async () => {
+  const app = setup();
+  const field = app.get("#textInput");
+  field.value = "aXXb";
+  field.selectionStart = 1;
+  field.selectionEnd = 3;
+  await paste(app, { files: [picture()], getData: type => type === "text/plain" ? "中\n" : "" });
+  assert.equal(field.value, "a中\nb");
+  assert.equal(app.get("#textForm button[type='submit']").textContent, "发送图文");
+  const send = () => app.get("#textForm").emit("submit");
+  const first = send();
+  assert.equal(app.uploads[0].form.get("text"), field.value);
+  await app.uploads[0].emit("error");
+  await first;
+  assert.equal(app.run("state.pastedImages[0].remove.disabled"), false);
+  const partial = send();
+  await app.uploads[1].finish();
+  await partial;
+  assert.equal(field.value, "a中\nb");
+  assert.match(app.get("#toast").textContent, /核对/);
+  assert.deepEqual(app.revoked, []);
+  const retry = send();
+  await app.uploads[2].finish(201, { items: [
+    { kind: "file", size: 6, id: "picture", downloadUrl: "/download/picture" },
+    { kind: "text", content: field.value, id: "message" },
+  ] });
+  await retry;
+  assert.equal(field.value, "");
+  assert.equal(app.run("state.pastedImages.length"), 0);
+  assert.deepEqual(app.revoked, ["blob:1"]);
+});
+
+test("paste enforces the image budget and checks the combined item count on send", async () => {
+  const app = setup();
+  await paste(app, { files: [picture()] });
+  await paste(app, { files: [picture("big.png", "image/png", new Uint8Array(1020))] });
+  assert.equal(app.run("state.pastedImages.length"), 1);
+  assert.match(app.get("#toast").textContent, /总大小/);
+  app.get("#textInput").value = "message";
+  app.run("state.config.maxItems = 1");
+  await app.get("#textForm").emit("submit");
+  assert.match(app.get("#toast").textContent, /最多发送/);
+  assert.equal(app.uploads.length, 0);
+  assert.equal(app.run("state.pastedImages.length"), 1);
+});
 
 test("retention label distinguishes an unlimited count from a positive limit", async () => {
   const app = setup();
@@ -398,8 +575,8 @@ test("extension during upload updates immediately and unlocks even if refresh is
   let release, requests = 0;
   app.context.api = async () => { requests++; return { item: { expiresAt: 3456 } }; };
   app.context.refreshItems = () => new Promise(resolve => { release = resolve; });
-  const pending = app.context.extendFile("a", 1800, button);
-  await app.context.extendFile("a", 1800, button);
+  const pending = app.context.extendItem("a", 1800, button);
+  await app.context.extendItem("a", 1800, button);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(requests, 1);
   assert.equal(app.get(".expiry-countdown").dataset.expiresAt, "3456");
@@ -407,7 +584,7 @@ test("extension during upload updates immediately and unlocks even if refresh is
   release();
   await pending;
   app.context.api = async () => { throw new Error("connection lost"); };
-  await app.context.extendFile("a", 1800, button);
+  await app.context.extendItem("a", 1800, button);
   assert.equal(button.disabled, false);
 });
 

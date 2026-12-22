@@ -230,6 +230,103 @@ textarea:focus-visible {
   outline-offset: -3px;
 }
 
+.draft-images:not([hidden]) {
+  display: flex;
+  gap: 12px;
+  overflow-x: auto;
+  padding: 10px 16px 14px;
+}
+
+.draft-image {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.image-preview {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 116px;
+  height: 84px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-soft);
+  color: var(--primary-strong);
+  font-size: 14px;
+  cursor: zoom-in;
+}
+
+.image-preview:hover {
+  background: #edf8fa;
+  border-color: var(--primary);
+}
+
+.image-preview img {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  object-fit: contain;
+}
+
+.remove-image {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 28px;
+  min-height: 28px;
+  padding: 0;
+  background: var(--text);
+  color: #fff;
+  border: 2px solid var(--surface);
+  border-radius: 50%;
+  font-size: 18px;
+  line-height: 1;
+}
+
+.image-dialog {
+  width: fit-content;
+  min-width: min(320px, 94vw);
+  max-width: 94vw;
+  max-height: 94vh;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  color: var(--text);
+}
+
+.image-dialog::backdrop {
+  background: rgba(22, 32, 42, 0.65);
+}
+
+.image-dialog .panel-head {
+  flex-direction: row;
+  align-items: center;
+  padding: 6px 8px 6px 16px;
+}
+
+#imageTitle {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 15px;
+}
+
+.image-dialog .dialog-close {
+  flex-shrink: 0;
+  width: 44px;
+  min-height: 44px;
+}
+
+#fullImage {
+  display: block;
+  max-width: 100%;
+  max-height: calc(94vh - 60px);
+  margin: auto;
+  object-fit: contain;
+}
+
 .form-row {
   display: flex;
   align-items: center;
@@ -352,6 +449,7 @@ textarea:focus-visible {
 
 .item-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   min-width: 0;
@@ -396,6 +494,7 @@ textarea:focus-visible {
 }
 
 .text-body {
+  min-width: 0;
   max-height: 220px;
   overflow: auto;
   margin: 0;
@@ -422,13 +521,13 @@ textarea:focus-visible {
   font-weight: 700;
 }
 
-.file-size {
+.item-size {
   flex: 0 0 auto;
   color: var(--muted);
   font-size: 13px;
 }
 
-.file-details {
+.item-details {
   display: flex;
   flex: 0 1 auto;
   align-items: center;
@@ -436,6 +535,10 @@ textarea:focus-visible {
   gap: 10px;
   flex-wrap: wrap;
   white-space: nowrap;
+}
+
+.text-body + .item-details .item-size {
+  margin-right: auto;
 }
 
 .expiry-countdown {
@@ -726,6 +829,20 @@ textarea:focus-visible {
   .item-actions button {
     min-height: 44px;
   }
+
+  .remove-image {
+    width: 44px;
+    min-height: 44px;
+  }
+
+  .expiry-extension select,
+  .expiry-extension button {
+    min-height: 44px;
+  }
+
+  .file-body:has(.image-preview) {
+    flex-wrap: wrap;
+  }
 }
 
 @media (max-width: 480px) {
@@ -745,9 +862,14 @@ textarea:focus-visible {
     width: 100%;
   }
 
-  .file-details {
+  .file-body .image-preview {
+    width: 100%;
+    height: 144px;
+  }
+
+  .item-details {
     display: grid;
-    grid-template-columns: auto minmax(104px, auto);
+    grid-template-columns: minmax(0, 1fr) minmax(104px, auto);
     width: 100%;
     white-space: normal;
   }
@@ -765,11 +887,6 @@ textarea:focus-visible {
     grid-column: 1 / -1;
     grid-template-columns: minmax(0, 1fr) auto;
     width: 100%;
-  }
-
-  .expiry-extension select,
-  .expiry-extension button {
-    min-height: 44px;
   }
 
   .icon-btn {
